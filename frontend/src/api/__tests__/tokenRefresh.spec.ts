@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import axios from 'axios'
 
+// 刷新只有 postRefresh 一个网络出口，且刻意使用裸 axios（不经过 401 拦截器）。
 vi.mock('axios', () => ({
   default: {
     post: vi.fn()
@@ -19,14 +20,10 @@ function seedSession(overrides: Partial<Record<string, string>> = {}): void {
 function refreshedResponse() {
   return {
     data: {
-      code: 0,
-      message: 'ok',
-      data: {
         access_token: 'new-access',
         refresh_token: 'new-refresh',
         expires_in: 3600,
         token_type: 'Bearer'
-      }
     }
   }
 }
@@ -34,6 +31,7 @@ function refreshedResponse() {
 describe('refreshAuthTokens', () => {
   beforeEach(() => {
     localStorage.clear()
+    vi.stubEnv('VITE_API_BASE_URL', '')
     mockedPost.mockReset()
     vi.resetModules()
     Object.defineProperty(navigator, 'locks', {
@@ -44,6 +42,7 @@ describe('refreshAuthTokens', () => {
 
   afterEach(() => {
     vi.useRealTimers()
+    vi.unstubAllEnvs()
   })
 
   it('shares one refresh request between concurrent callers in the same document', async () => {
@@ -60,6 +59,7 @@ describe('refreshAuthTokens', () => {
     const second = refreshAuthTokens({ failedAccessToken: 'old-access' })
 
     expect(mockedPost).toHaveBeenCalledTimes(1)
+    expect(mockedPost).toHaveBeenCalledWith('/api/v1/auth/refresh', { refresh_token: 'old-refresh' }, expect.any(Object))
     resolveRequest(refreshedResponse())
 
     await expect(first).resolves.toMatchObject({ access_token: 'new-access' })

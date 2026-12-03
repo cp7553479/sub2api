@@ -1,0 +1,26 @@
+# sub2api 前端
+
+Vue 3 / TypeScript / Pinia / Vite。平台统一管理账户、密码和会话；sub2api 保留业务账户、API key、分组和用量。
+
+## 配置
+
+登录经 OIDC 跳转到平台账号授权页，回调与后续请求全部走 sub2api 自己的 `/api/v1`；前端构建不需要任何平台地址，相关配置全部由后端环境变量提供。
+
+业务 API 继续使用 `VITE_API_BASE_URL`（默认 `/api/v1`）。本地开发可通过 `VITE_DEV_PROXY_TARGET` 指向业务后端。公开构建配置中不得放入数据库密码或平台管理密钥。
+
+## 开发与验证
+
+使用 pnpm 9 和本目录的锁文件；位于父仓库中时用 `--ignore-workspace` 隔离安装。
+
+```bash
+pnpm install --ignore-workspace --frozen-lockfile
+pnpm --ignore-workspace dev
+pnpm --ignore-workspace typecheck
+pnpm --ignore-workspace test:run
+pnpm --ignore-workspace lint:check
+pnpm --ignore-workspace build
+```
+
+登录经 OIDC 跳转到平台授权页，回调以一次性中间码换取 sub2api 自己签发的本地会话，再以该会话获取 `/api/v1/auth/me` 的业务 User；平台用户 UUID 与业务 bigint ID 分开。未通过业务准入时不保留浏览器登录态；退出总是清除本地状态。
+
+本地用户 OAuth 绑定、Passkey、TOTP、管理 MCP 授权、管理员密钥和安装建号入口已移除。供应商订阅 OAuth、微信支付回调和业务 API key 保持原生流程。
