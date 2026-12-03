@@ -23,8 +23,7 @@
         </div>
       </div>
 
-      <ProfileEmailForm />
-      <ProfilePasswordForm />
+      <ProfilePlatformAccountCard v-if="platformAccountUrl" />
 
       <ProfileBalanceNotifyCard
         v-if="user && balanceLowNotifyEnabled"
@@ -46,8 +45,7 @@ import { Icon } from '@/components/icons'
 import AppLayout from '@/components/layout/AppLayout.vue'
 import ProfileBalanceNotifyCard from '@/components/user/profile/ProfileBalanceNotifyCard.vue'
 import ProfileInfoCard from '@/components/user/profile/ProfileInfoCard.vue'
-import ProfilePasswordForm from '@/components/user/profile/ProfilePasswordForm.vue'
-import ProfileEmailForm from '@/components/user/profile/ProfileEmailForm.vue'
+import ProfilePlatformAccountCard from '@/components/user/profile/ProfilePlatformAccountCard.vue'
 import { useAppStore } from '@/stores/app'
 import { useAuthStore } from '@/stores/auth'
 
@@ -55,6 +53,7 @@ const { t } = useI18n()
 const appStore = useAppStore()
 const authStore = useAuthStore()
 const user = computed(() => authStore.user)
+const platformAccountUrl = computed(() => appStore.cachedPublicSettings?.platform_account_url ?? '')
 
 const contactInfo = ref('')
 const balanceLowNotifyEnabled = ref(false)

@@ -53,11 +53,13 @@ describe('actual route authorization', () => {
   it('removes native identity/setup/MCP routes while retaining payment OAuth', async () => {
     await import('@/router')
     const paths = harness.routes.map((route) => route.path)
-    for (const retired of ['/setup', '/email-verify', '/auth/callback', '/auth/wechat/callback', '/oauth/mcp/authorize', '/settings/mcp']) {
+    for (const retired of ['/setup', '/email-verify', '/auth/callback', '/auth/wechat/callback', '/oauth/mcp/authorize', '/settings/mcp', '/auth/oauth/oidc/start']) {
       expect(paths).not.toContain(retired)
     }
     expect(paths).toContain('/login')
-    expect(paths).toContain('/register')
+    // 注册在平台完成；sub2api 只接收平台回调
+    expect(paths).not.toContain('/register')
+    expect(paths).toContain('/auth/oidc/callback')
     expect(paths).toContain('/auth/wechat/payment/callback')
   })
 })

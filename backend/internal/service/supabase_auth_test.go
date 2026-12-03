@@ -2,288 +2,418 @@ package service
 
 import (
 	"context"
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
-	"encoding/base64"
-	"encoding/json"
-	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
-	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 )
 
-type currentPlatformState struct {
+// ===== 测试替身 =====
+
+// memoryRefreshStore 是 RefreshTokenStore 的内存实现。
+type memoryRefreshStore struct {
+	mu     sync.Mutex
+	rows   map[string]RefreshTokenRow
+	nextID int
+}
+
+func newMemoryRefreshStore() *memoryRefreshStore {
+	return &memoryRefreshStore{rows: map[string]RefreshTokenRow{}}
+}
+
+func (s *memoryRefreshStore) Create(_ context.Context, row RefreshTokenRow) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, exists := s.rows[row.TokenHash]; exists {
+		return nil
+	}
+	s.rows[row.TokenHash] = row
+	return nil
+}
+
+func (s *memoryRefreshStore) Consume(_ context.Context, tokenHash string, now time.Time) (*RefreshTokenRow, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	row, ok := s.rows[tokenHash]
+	if !ok || row.ExpiresAt.Before(now) {
+		return nil, ErrSessionInvalid
+	}
+	delete(s.rows, tokenHash)
+	return &row, nil
+}
+
+func (s *memoryRefreshStore) RevokeFamily(_ context.Context, userID int64, familyID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for k, row := range s.rows {
+		if row.FamilyID == familyID && (userID == 0 || row.UserID == userID) {
+			delete(s.rows, k)
+		}
+	}
+	return nil
+}
+
+func (s *memoryRefreshStore) RevokeUser(_ context.Context, userID int64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for k, row := range s.rows {
+		if row.UserID == userID {
+			delete(s.rows, k)
+		}
+	}
+	return nil
+}
+
+func (s *memoryRefreshStore) count() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.rows)
+}
+
+// memoryUsers 只提供会话需要的 GetByID。
+type memoryUsers struct {
+	UserRepository
+	user *User
+	err  error
+}
+
+func (u *memoryUsers) GetByID(context.Context, int64) (*User, error) { return u.user, u.err }
+
+// snapshotPlatform 以内存状态实现平台身份仓储，并记录复核写入。
+type snapshotPlatform struct {
 	platformTestRepository
-	identity      SupabaseIdentity
-	activeSession bool
-	err           error
-	userReads     int
-	keyReads      int
+	mu       sync.Mutex
+	identity SupabaseIdentity
+	err      error
+	stored   []PermissionSnapshot
+	revoked  []int64
+	keyReads int
+	snapErr  error
 }
 
-func (r *currentPlatformState) GetUser(context.Context, uuid.UUID) (*SupabaseIdentity, error) {
-	r.userReads++
-	if r.err != nil {
-		return nil, r.err
+func (p *snapshotPlatform) RequireBusinessUser(context.Context, int64) (*SupabaseIdentity, error) {
+	p.keyReads++
+	if p.err != nil {
+		return nil, p.err
 	}
-	result := r.identity
-	return &result, nil
-}
-func (r *currentPlatformState) SessionActive(context.Context, uuid.UUID, uuid.UUID) (bool, error) {
-	return r.activeSession, nil
-}
-func (r *currentPlatformState) RequireBusinessUser(context.Context, int64) (*SupabaseIdentity, error) {
-	r.keyReads++
-	if r.err != nil {
-		return nil, r.err
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	id := p.identity
+	if id.Status != StatusActive {
+		return nil, ErrPlatformDisabled
 	}
-	result := r.identity
-	return &result, nil
+	return &id, nil
 }
 
-type bindingRecorder struct {
-	calls  int
-	userID uuid.UUID
-	err    error
+func (p *snapshotPlatform) GetUser(context.Context, uuid.UUID) (*SupabaseIdentity, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	id := p.identity
+	return &id, nil
 }
 
-func (r *bindingRecorder) GetOrCreateSupabaseUser(_ context.Context, id uuid.UUID) (*User, error) {
-	r.calls++
-	r.userID = id
-	if r.err != nil {
-		return nil, r.err
+func (p *snapshotPlatform) StoreSnapshot(_ context.Context, _ uuid.UUID, snap *PermissionSnapshot) (*SupabaseIdentity, error) {
+	if p.snapErr != nil {
+		return nil, p.snapErr
 	}
-	// A stored native admin role must never grant platform administration.
-	return &User{ID: 42, SupabaseUserID: id.String(), Email: "stale-native@example.test", Role: RoleAdmin, Status: StatusActive}, nil
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.stored = append(p.stored, *snap)
+	p.identity.IsAdmin = snap.Admin
+	p.identity.Status = StatusActive
+	if !snap.Access {
+		p.identity.Status = StatusDisabled
+		p.revoked = append(p.revoked, p.identity.BusinessID)
+	}
+	now := time.Now()
+	p.identity.SnapshotAt = &now
+	id := p.identity
+	return &id, nil
 }
 
-type platformAuthFixture struct {
-	service        *SupabaseAuthService
-	platform       *currentPlatformState
-	bindings       *bindingRecorder
-	key            *ecdsa.PrivateKey
-	reads          atomic.Int64
-	server         *httptest.Server
-	responseStatus atomic.Int64
+func (p *snapshotPlatform) snapshotCount() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.stored)
 }
 
-func newPlatformAuthFixture(t *testing.T) *platformAuthFixture {
+type authFixture struct {
+	svc           *SupabaseAuthService
+	sessions      *LocalSessionService
+	platform      *snapshotPlatform
+	store         *memoryRefreshStore
+	users         *memoryUsers
+	platformHTTP  *httptest.Server
+	platformHits  atomic.Int64
+	platformReply atomic.Int64 // 0 = 200 with access; otherwise HTTP status
+	revoke        atomic.Bool  // when true the platform answers access:false
+	now           time.Time
+}
+
+const testUID = "68c2fd76-2524-45c3-b7d3-7e24a9144357"
+
+func newAuthFixture(t *testing.T, snapshotAge time.Duration) *authFixture {
 	t.Helper()
-	f := &platformAuthFixture{}
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	require.NoError(t, err)
-	f.key = key
-	f.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		f.reads.Add(1)
-		if status := f.responseStatus.Load(); status != 0 {
-			w.WriteHeader(int(status))
+	f := &authFixture{now: time.Now()}
+	f.platformHTTP = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		f.platformHits.Add(1)
+		require.Equal(t, "/platform/permissions/sub2api/"+testUID, r.URL.Path)
+		if status := int(f.platformReply.Load()); status != 0 {
+			w.WriteHeader(status)
 			return
 		}
-		require.NoError(t, json.NewEncoder(w).Encode(map[string]any{"keys": []any{map[string]any{
-			"kty": "EC", "crv": "P-256", "kid": "platform-key", "alg": "ES256", "use": "sig",
-			"x": base64.RawURLEncoding.EncodeToString(f.key.X.FillBytes(make([]byte, 32))),
-			"y": base64.RawURLEncoding.EncodeToString(f.key.Y.FillBytes(make([]byte, 32))),
-		}}}))
+		w.Header().Set("Content-Type", "application/json")
+		if f.revoke.Load() {
+			_, _ = w.Write([]byte(`{"permissions":{"access":false,"admin":false},"version":"3"}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"permissions":{"access":true,"admin":true},"version":"2"}`))
 	}))
-	t.Cleanup(f.server.Close)
-	f.platform = &currentPlatformState{identity: SupabaseIdentity{UserID: uuid.New(), Email: "current@example.test", Status: StatusActive}, activeSession: true}
-	f.bindings = &bindingRecorder{}
-	cfg := &config.Config{Supabase: config.SupabaseConfig{Issuer: "https://identity.example.test/auth/v1", Audience: "authenticated", APIURL: "https://platform.example.test", JWKSURL: f.server.URL, BridgeSchema: "platform_bridge", JWKSCacheTTLSeconds: 300, JWKSRefreshIntervalSeconds: 10, HTTPTimeoutSeconds: 2}}
-	f.service, err = NewSupabaseAuthService(cfg, f.platform, f.bindings)
+	t.Cleanup(f.platformHTTP.Close)
+	snapshotAt := f.now.Add(-snapshotAge)
+	f.platform = &snapshotPlatform{identity: SupabaseIdentity{
+		UserID: uuid.MustParse(testUID), Email: "current@example.test", Status: StatusActive, BusinessID: 42, SnapshotAt: &snapshotAt,
+	}}
+	f.store = newMemoryRefreshStore()
+	f.users = &memoryUsers{user: &User{ID: 42, SupabaseUserID: testUID, Email: "stale-native@example.test", Role: RoleAdmin, Status: StatusActive}}
+	key := strings.Repeat("k", 32)
+	cfg := &config.Config{
+		JWT: config.JWTConfig{Secret: strings.Repeat("s", 32), AccessTokenExpireMinutes: 60, RefreshTokenExpireDays: 30},
+		Supabase: config.SupabaseConfig{
+			Issuer: "https://identity.example.test/auth/v1", ClientID: "sub2api", ClientSecret: "client-secret-0123456789abcdef",
+			RedirectURL: "https://sub2api.example.test/api/v1/auth/oidc/callback", PlatformAPIURL: f.platformHTTP.URL,
+			PlatformServiceKey: key, PermissionSnapshotTTLSeconds: 60, BridgeSchema: "platform_bridge", HTTPTimeoutSeconds: 2,
+		},
+	}
+	var err error
+	f.sessions, err = NewLocalSessionService(cfg, f.users, f.store)
 	require.NoError(t, err)
+	f.sessions.nowFn = func() time.Time { return f.now }
+	f.svc, err = NewSupabaseAuthService(cfg, f.platform, f.sessions)
+	require.NoError(t, err)
+	f.svc.nowFn = func() time.Time { return f.now }
 	return f
 }
-func (f *platformAuthFixture) claims() jwt.MapClaims {
-	return jwt.MapClaims{
-		"iss": f.service.cfg.Issuer, "aud": "authenticated", "sub": f.platform.identity.UserID.String(), "session_id": uuid.NewString(), "exp": time.Now().Add(time.Hour).Unix(),
-		"role": "admin", "user_metadata": map[string]any{"is_admin": true, "role": "admin"},
-	}
-}
-func (f *platformAuthFixture) sign(t *testing.T, claims jwt.MapClaims) string {
+
+func (f *authFixture) token(t *testing.T) string {
 	t.Helper()
-	token := jwt.NewWithClaims(jwt.SigningMethodES256, claims)
-	token.Header["kid"] = "platform-key"
-	value, err := token.SignedString(f.key)
+	s, err := f.sessions.Issue(context.Background(), f.users.user)
 	require.NoError(t, err)
-	return value
+	return s.AccessToken
 }
 
-func TestSupabaseTokenBoundaries(t *testing.T) {
-	for _, test := range []struct {
-		name   string
-		change func(jwt.MapClaims)
-	}{
-		{"issuer", func(c jwt.MapClaims) { c["iss"] = "https://other.example.test" }},
-		{"audience", func(c jwt.MapClaims) { c["aud"] = "service_role" }},
-		{"expired", func(c jwt.MapClaims) { c["exp"] = time.Now().Add(-time.Minute).Unix() }},
-		{"missing expiry", func(c jwt.MapClaims) { delete(c, "exp") }},
-		{"future", func(c jwt.MapClaims) { c["nbf"] = time.Now().Add(time.Hour).Unix() }},
-		{"subject", func(c jwt.MapClaims) { c["sub"] = "not-a-uuid" }},
-		{"empty subject", func(c jwt.MapClaims) { c["sub"] = uuid.Nil.String() }},
-		{"session", func(c jwt.MapClaims) { c["session_id"] = "not-a-uuid" }},
-		{"missing session", func(c jwt.MapClaims) { delete(c, "session_id") }},
+// ===== 本地会话 =====
+
+func TestLocalSessionVerifyRejectsTamperedExpiredAndWrongAlgorithm(t *testing.T) {
+	f := newAuthFixture(t, 0)
+	token := f.token(t)
+	_, _, err := f.sessions.Verify(token)
+	require.NoError(t, err)
+
+	for name, mutate := range map[string]func() string{
+		"tampered payload": func() string {
+			parts := splitJWT(token)
+			return parts[0] + "." + parts[1][:len(parts[1])-2] + "AA." + parts[2]
+		},
+		"unsigned alg none": func() string {
+			parts := splitJWT(token)
+			return `{"alg":"none","typ":"JWT"}` + "." + parts[1] + "."
+		},
+		"expired": func() string {
+			f.now = f.now.Add(61 * time.Minute)
+			return token
+		},
+		"garbage": func() string { return "not-a-jwt" },
+		"empty":   func() string { return "" },
 	} {
-		t.Run(test.name, func(t *testing.T) {
-			f := newPlatformAuthFixture(t)
-			claims := f.claims()
-			test.change(claims)
-			_, _, err := f.service.ResolveUser(context.Background(), f.sign(t, claims))
-			require.ErrorIs(t, err, ErrPlatformToken)
-			require.Zero(t, f.platform.userReads)
-			require.Zero(t, f.bindings.calls)
-		})
+		_, _, err := f.sessions.Verify(mutate())
+		require.ErrorIs(t, err, ErrSessionInvalid, name)
 	}
-	t.Run("HMAC", func(t *testing.T) {
-		f := newPlatformAuthFixture(t)
-		token := jwt.NewWithClaims(jwt.SigningMethodHS256, f.claims())
-		token.Header["kid"] = "platform-key"
-		encoded, err := token.SignedString([]byte("native-secret"))
-		require.NoError(t, err)
-		_, err = f.service.Authenticate(context.Background(), encoded)
-		require.ErrorIs(t, err, ErrPlatformToken)
-		require.Zero(t, f.reads.Load())
-	})
-	t.Run("signature", func(t *testing.T) {
-		f := newPlatformAuthFixture(t)
-		other, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-		require.NoError(t, err)
-		token := jwt.NewWithClaims(jwt.SigningMethodES256, f.claims())
-		token.Header["kid"] = "platform-key"
-		encoded, err := token.SignedString(other)
-		require.NoError(t, err)
-		_, err = f.service.Authenticate(context.Background(), encoded)
-		require.ErrorIs(t, err, ErrPlatformToken)
-	})
 }
 
-func TestSupabaseUsesCurrentPlatformStateAndUUID(t *testing.T) {
-	f := newPlatformAuthFixture(t)
-	token := f.sign(t, f.claims())
-	user, identity, err := f.service.ResolveUser(context.Background(), token)
+func splitJWT(token string) []string {
+	return strings.Split(token, ".")
+}
+
+func TestLocalSessionRefreshRotatesAndRejectsReplay(t *testing.T) {
+	f := newAuthFixture(t, 0)
+	first, err := f.sessions.Issue(context.Background(), f.users.user)
 	require.NoError(t, err)
-	require.Equal(t, RoleUser, user.Role)
+	second, err := f.sessions.Refresh(context.Background(), first.RefreshToken)
+	require.NoError(t, err)
+	require.NotEqual(t, first.RefreshToken, second.RefreshToken)
+	require.Equal(t, 1, f.store.count(), "rotation replaces the old refresh token instead of keeping it")
+
+	_, err = f.sessions.Refresh(context.Background(), first.RefreshToken)
+	require.ErrorIs(t, err, ErrSessionInvalid, "a rotated refresh token must never work twice")
+	third, err := f.sessions.Refresh(context.Background(), second.RefreshToken)
+	require.NoError(t, err)
+	require.NotEqual(t, second.RefreshToken, third.RefreshToken)
+}
+
+func TestLocalSessionLogoutRevokesWholeFamily(t *testing.T) {
+	f := newAuthFixture(t, 0)
+	first, err := f.sessions.Issue(context.Background(), f.users.user)
+	require.NoError(t, err)
+	second, err := f.sessions.Refresh(context.Background(), first.RefreshToken)
+	require.NoError(t, err)
+	require.NoError(t, f.sessions.Logout(context.Background(), second.AccessToken))
+	_, err = f.sessions.Refresh(context.Background(), second.RefreshToken)
+	require.ErrorIs(t, err, ErrSessionInvalid, "logout revokes the refresh token")
+	require.Equal(t, 0, f.store.count())
+	// 已签发的 access token 在到期前仍是合法 JWT（固有无状态属性）；
+	// 撤销访问依赖平台权限复核，而不是让 JWT 立即失效。
+	_, _, err = f.sessions.Verify(second.AccessToken)
+	require.NoError(t, err)
+}
+
+func TestLocalSessionRefreshRejectsDisabledUserAndRevokesAll(t *testing.T) {
+	f := newAuthFixture(t, 0)
+	s, err := f.sessions.Issue(context.Background(), f.users.user)
+	require.NoError(t, err)
+	f.users.user.Status = StatusDisabled
+	_, err = f.sessions.Refresh(context.Background(), s.RefreshToken)
+	require.ErrorIs(t, err, ErrPlatformDisabled)
+	require.Equal(t, 0, f.store.count(), "refresh by a disabled user revokes every session of that user")
+}
+
+// ===== 解析与权限 =====
+
+func TestResolveUserUsesPlatformSnapshotNotLocalRole(t *testing.T) {
+	f := newAuthFixture(t, 0)
+	token := f.token(t)
+	user, identity, err := f.svc.ResolveUser(context.Background(), token)
+	require.NoError(t, err)
+	require.Equal(t, RoleUser, user.Role, "a locally stored admin role never grants administration")
 	require.False(t, identity.IsAdmin)
-	require.Equal(t, f.platform.identity.UserID, f.bindings.userID)
+	require.Equal(t, "current@example.test", user.Email, "email comes from the platform-synced identity")
+	require.NotEmpty(t, identity.SessionID)
+
 	f.platform.identity.IsAdmin = true
-	user, _, err = f.service.ResolveUser(context.Background(), token)
+	user, _, err = f.svc.ResolveUser(context.Background(), token)
 	require.NoError(t, err)
 	require.Equal(t, RoleAdmin, user.Role)
-	f.platform.identity.IsAdmin = false
-	f.platform.identity.Email = "changed@example.test"
-	user, _, err = f.service.ResolveUser(context.Background(), token)
-	require.NoError(t, err)
-	require.Equal(t, RoleUser, user.Role)
-	require.Equal(t, "changed@example.test", user.Email)
-	require.Equal(t, int64(1), f.reads.Load(), "public JWKS can be cached")
-	require.Equal(t, 3, f.platform.userReads, "authorization state must be read on every request")
+	require.Zero(t, f.platformHits.Load(), "a fresh snapshot must not call the platform")
+}
+
+func TestResolveUserRejectsMissingDisabledAndUnbound(t *testing.T) {
+	f := newAuthFixture(t, 0)
+	token := f.token(t)
+	_, _, err := f.svc.ResolveUser(context.Background(), "garbage")
+	require.ErrorIs(t, err, ErrPlatformToken)
+
 	f.platform.identity.Status = StatusDisabled
-	_, _, err = f.service.ResolveUser(context.Background(), token)
+	_, _, err = f.svc.ResolveUser(context.Background(), token)
 	require.ErrorIs(t, err, ErrPlatformDisabled)
-	require.Equal(t, 3, f.bindings.calls)
+
 	f.platform.identity.Status = StatusActive
-	f.platform.activeSession = false
-	_, _, err = f.service.ResolveUser(context.Background(), token)
-	require.ErrorIs(t, err, ErrPlatformSession)
-	require.Equal(t, 3, f.bindings.calls)
 	f.platform.err = ErrPlatformIdentity
-	_, _, err = f.service.ResolveUser(context.Background(), token)
+	_, _, err = f.svc.ResolveUser(context.Background(), token)
 	require.ErrorIs(t, err, ErrPlatformIdentity)
-	require.Equal(t, 3, f.bindings.calls)
-}
 
-func TestSupabaseJWKSUnavailableNeverAuthorizesOrMasqueradesAsInvalidToken(t *testing.T) {
-	f := newPlatformAuthFixture(t)
-	token := f.sign(t, f.claims())
-	f.responseStatus.Store(503)
-	for range 2 {
-		_, err := f.service.Authenticate(context.Background(), token)
-		require.Equal(t, 503, infraerrors.Code(err))
-		require.Zero(t, f.platform.userReads)
-	}
-	require.Equal(t, int64(1), f.reads.Load(), "failed refresh is rate limited")
-	f.responseStatus.Store(0)
-	f.service.refreshedAt = time.Time{}
-	_, err := f.service.Authenticate(context.Background(), token)
-	require.NoError(t, err)
-	f.service.expiresAt = time.Time{}
-	f.service.refreshedAt = time.Time{}
-	f.responseStatus.Store(503)
-	_, err = f.service.Authenticate(context.Background(), token)
+	f.platform.err = infraerrors.ServiceUnavailable("PLATFORM_UNAVAILABLE", "offline")
+	_, _, err = f.svc.ResolveUser(context.Background(), token)
 	require.Equal(t, 503, infraerrors.Code(err))
-	require.Equal(t, 1, f.platform.userReads, "stale signing keys must not authorize")
 }
 
-func TestSupabaseIdentityDeletedBetweenVerificationAndBindingIsUnauthorized(t *testing.T) {
-	f := newPlatformAuthFixture(t)
-	f.bindings.err = ErrUserNotFound
-	_, _, err := f.service.ResolveUser(context.Background(), f.sign(t, f.claims()))
-	require.ErrorIs(t, err, ErrPlatformIdentity)
-	require.Equal(t, http.StatusUnauthorized, infraerrors.Code(err))
-	f.bindings.err = infraerrors.ServiceUnavailable("PLATFORM_UNAVAILABLE", "offline")
-	_, _, err = f.service.ResolveUser(context.Background(), f.sign(t, f.claims()))
-	require.Equal(t, http.StatusServiceUnavailable, infraerrors.Code(err))
+func TestStaleSnapshotRechecksPlatformAndAppliesAnswer(t *testing.T) {
+	f := newAuthFixture(t, 2*time.Minute)
+	token := f.token(t)
+	user, _, err := f.svc.ResolveUser(context.Background(), token)
+	require.NoError(t, err)
+	require.Equal(t, 1, int(f.platformHits.Load()), "an expired snapshot triggers exactly one recheck")
+	require.Equal(t, RoleAdmin, user.Role, "the platform answer is applied")
+	require.Equal(t, 1, f.platform.snapshotCount())
+
+	_, _, err = f.svc.ResolveUser(context.Background(), token)
+	require.NoError(t, err)
+	require.Equal(t, 1, int(f.platformHits.Load()), "the refreshed snapshot is trusted again until it ages out")
 }
 
-type cachedPlatformKey struct {
-	*authInvalidationCacheStub
-	entry *APIKeyAuthCacheEntry
-	reads int
+func TestPlatformRevokingAccessIsAppliedImmediately(t *testing.T) {
+	f := newAuthFixture(t, 2*time.Minute)
+	f.revoke.Store(true)
+	token := f.token(t)
+	_, _, err := f.svc.ResolveUser(context.Background(), token)
+	require.ErrorIs(t, err, ErrPlatformRevoked)
+	require.Equal(t, []int64{42}, f.platform.revoked, "revoking access revokes the user's sessions")
+	_, _, err = f.svc.ResolveUser(context.Background(), token)
+	require.ErrorIs(t, err, ErrPlatformDisabled)
 }
 
-func (c *cachedPlatformKey) GetAuthCache(context.Context, string) (*APIKeyAuthCacheEntry, error) {
-	c.reads++
-	return c.entry, nil
-}
-
-func TestPlatformDisableIsCheckedAfterL1AndL2KeyCacheHits(t *testing.T) {
-	for _, layer := range []string{"L1", "L2"} {
-		t.Run(layer, func(t *testing.T) {
-			ctx := context.Background()
-			platform := &currentPlatformState{identity: SupabaseIdentity{UserID: uuid.New(), Status: StatusActive, IsAdmin: true}}
-			cfg := &config.Config{APIKeyAuth: config.APIKeyAuthCacheConfig{L2TTLSeconds: 60}}
-			cache := &cachedPlatformKey{authInvalidationCacheStub: &authInvalidationCacheStub{}}
-			if layer == "L1" {
-				cfg.APIKeyAuth.L1Size = 128
-				cfg.APIKeyAuth.L1TTLSeconds = 60
-			}
-			svc := NewAPIKeyService(nil, nil, nil, nil, nil, cache, cfg, platform)
-			entry := &APIKeyAuthCacheEntry{Snapshot: svc.snapshotFromAPIKey(ctx, &APIKey{ID: 9, UserID: 42, Status: StatusActive, User: &User{ID: 42, Role: RoleAdmin, Status: StatusActive}})}
-			cache.entry = entry
-			if layer == "L1" {
-				svc.setAuthCacheL1(svc.authCacheKey("sk-test"), entry)
-				svc.authCacheL1.Wait()
-				t.Cleanup(svc.authCacheL1.Close)
-			}
-			key, err := svc.GetByKey(ctx, "sk-test")
-			require.NoError(t, err)
-			require.Equal(t, RoleAdmin, key.User.Role)
-			platform.identity.IsAdmin = false
-			key, err = svc.GetByKey(ctx, "sk-test")
-			require.NoError(t, err)
-			require.Equal(t, RoleUser, key.User.Role)
-			platform.err = ErrPlatformDisabled
-			key, err = svc.GetByKey(ctx, "sk-test")
-			require.Nil(t, key)
-			require.ErrorIs(t, err, ErrPlatformDisabled)
-			platform.err = ErrPlatformIdentity
-			key, err = svc.GetByKey(ctx, "sk-test")
-			require.Nil(t, key)
-			require.ErrorIs(t, err, ErrPlatformIdentity)
-			platform.err = infraerrors.ServiceUnavailable("PLATFORM_UNAVAILABLE", "offline")
-			key, err = svc.GetByKey(ctx, "sk-test")
-			require.Nil(t, key)
-			require.Equal(t, 503, infraerrors.Code(err))
-			require.Equal(t, 5, platform.keyReads)
-			require.False(t, errors.Is(err, ErrPlatformToken))
-		})
+func TestPlatformUnavailableKeepsLastSnapshot(t *testing.T) {
+	for _, status := range []int{0, 500, 503} {
+		f := newAuthFixture(t, 2*time.Minute)
+		if status == 0 {
+			f.platformHTTP.Close()
+		} else {
+			f.platformReply.Store(int64(status))
+		}
+		token := f.token(t)
+		_, _, err := f.svc.ResolveUser(context.Background(), token)
+		require.NoError(t, err, "a transient platform failure must not lock users out")
+		require.Equal(t, 0, f.platform.snapshotCount(), "nothing is persisted when the platform did not answer")
 	}
+}
+
+func TestPlatformAuthRejectsServiceCredential(t *testing.T) {
+	f := newAuthFixture(t, 2*time.Minute)
+	f.platformReply.Store(401)
+	token := f.token(t)
+	_, _, err := f.svc.ResolveUser(context.Background(), token)
+	require.ErrorIs(t, err, ErrPlatformToken, "a platform 4xx is a definitive rejection, not a transient failure")
+}
+
+func TestUnconfirmedSnapshotNeverAuthorizes(t *testing.T) {
+	f := newAuthFixture(t, 0)
+	f.platform.identity.SnapshotAt = nil
+	_, _, err := f.svc.ResolveUser(context.Background(), f.token(t))
+	require.Error(t, err, "a user the platform has never confirmed must not be authorized")
+}
+
+// ===== 平台入账 =====
+
+type recordingTransferRepo struct {
+	err   error
+	calls []struct {
+		id     uuid.UUID
+		userID int64
+		amount float64
+	}
+}
+
+func (r *recordingTransferRepo) ApplyTransfer(_ context.Context, id uuid.UUID, userID int64, amount float64) error {
+	r.calls = append(r.calls, struct {
+		id     uuid.UUID
+		userID int64
+		amount float64
+	}{id, userID, amount})
+	return r.err
+}
+
+func TestCreditTransferIsIdempotentAndValidatesUser(t *testing.T) {
+	uid := uuid.MustParse(testUID)
+	repo := &recordingTransferRepo{}
+	platform := &snapshotPlatform{identity: SupabaseIdentity{UserID: uid, Status: StatusActive, BusinessID: 42}}
+	svc := NewCreditTransferService(platform, repo)
+	transferID := uuid.New()
+
+	require.NoError(t, svc.Apply(context.Background(), transferID, uid, 5))
+	require.Equal(t, 1, len(repo.calls))
+	require.Equal(t, int64(42), repo.calls[0].userID)
+
+	repo.err = ErrCreditTransferExists
+	require.NoError(t, svc.Apply(context.Background(), transferID, uid, 5), "a redelivered transfer is a success")
+	platform.identity.Status = StatusDisabled
+	require.ErrorIs(t, svc.Apply(context.Background(), uuid.New(), uid, 5), ErrCreditTransferRejected)
+	require.ErrorIs(t, svc.Apply(context.Background(), uuid.New(), uid, 0), ErrCreditTransferRejected)
+	require.Equal(t, 2, len(repo.calls), "rejected transfers never reach the ledger")
 }

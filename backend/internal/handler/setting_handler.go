@@ -17,6 +17,7 @@ import (
 type SettingHandler struct {
 	settingService           *service.SettingService
 	notificationEmailService *service.NotificationEmailService
+	platformAccountURL       string
 	version                  string
 }
 
@@ -26,6 +27,11 @@ func NewSettingHandler(settingService *service.SettingService, version string) *
 		settingService: settingService,
 		version:        version,
 	}
+}
+
+// SetPlatformAccountURL publishes where users manage their platform account (email/password).
+func (h *SettingHandler) SetPlatformAccountURL(url string) {
+	h.platformAccountURL = url
 }
 
 // SetNotificationEmailService attaches the public notification email service without
@@ -56,6 +62,7 @@ func (h *SettingHandler) GetPublicSettings(c *gin.Context) {
 		SiteSubtitle:                settings.SiteSubtitle,
 		APIBaseURL:                  settings.APIBaseURL,
 		ContactInfo:                 settings.ContactInfo,
+		PlatformAccountURL:          h.platformAccountURL,
 		DocURL:                      settings.DocURL,
 		HomeContent:                 settings.HomeContent,
 		CompactHomeEnabled:          settings.CompactHomeEnabled,

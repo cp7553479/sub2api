@@ -293,7 +293,7 @@ func TestRefreshOpenAIWSTurnBillingAPIKey(t *testing.T) {
 	for name, rejected := range map[string]error{
 		"platform disabled":  service.ErrPlatformDisabled,
 		"platform identity":  service.ErrPlatformIdentity,
-		"platform session":   service.ErrPlatformSession,
+		"platform revoked":   service.ErrPlatformRevoked,
 		"platform token":     service.ErrPlatformToken,
 		"wrapped (redacted)": fmt.Errorf("get api key: %w", service.ErrPlatformDisabled),
 	} {

@@ -813,6 +813,11 @@ func ProvideAPIKeyService(
 // ProviderSet is the Wire provider set for all services
 var ProviderSet = wire.NewSet(
 	// Core services
+	NewLocalSessionService,
+	NewOIDCStateStore,
+	NewOIDCHandoverStore,
+	NewOIDCAuthService,
+	NewCreditTransferService,
 	NewSupabaseAuthService,
 	NewUserService,
 	ProvideAPIKeyService,

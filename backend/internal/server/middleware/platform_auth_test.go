@@ -31,7 +31,7 @@ func (r *resolvedPlatformFixture) ResolveUser(_ context.Context, token string) (
 	if r.admin {
 		role = service.RoleAdmin
 	}
-	return &service.User{ID: 12, Concurrency: 3, Role: role}, &service.SupabaseIdentity{UserID: uuid.New(), SessionID: uuid.New(), Email: "platform@example.test", IsAdmin: r.admin}, nil
+	return &service.User{ID: 12, Concurrency: 3, Role: role}, &service.SupabaseIdentity{UserID: uuid.New(), SessionID: uuid.NewString(), Email: "platform@example.test", IsAdmin: r.admin}, nil
 }
 
 func TestPlatformAdminHTTPAndWebSocketUseSameResolver(t *testing.T) {
@@ -74,7 +74,7 @@ func TestPlatformAdminHTTPAndWebSocketUseSameResolver(t *testing.T) {
 			res = httptest.NewRecorder()
 			router.ServeHTTP(res, request())
 			require.Equal(t, 403, res.Code)
-			auth.err = service.ErrPlatformSession
+			auth.err = service.ErrPlatformRevoked
 			res = httptest.NewRecorder()
 			router.ServeHTTP(res, request())
 			require.Equal(t, 401, res.Code)
@@ -206,7 +206,7 @@ func TestPlatformKeyErrorsPreserveNativeAndGoogleProtocolStatus(t *testing.T) {
 }
 
 func TestOptionalPlatformAuthenticationDoesNotDowngradeInvalidSessions(t *testing.T) {
-	auth := &resolvedPlatformFixture{err: service.ErrPlatformSession}
+	auth := &resolvedPlatformFixture{err: service.ErrPlatformRevoked}
 	router := gin.New()
 	router.GET("/public", gin.HandlerFunc(optionalPlatformAuth(auth, nil)), func(c *gin.Context) { c.Status(204) })
 	request := func(header string) int {

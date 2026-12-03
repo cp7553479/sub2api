@@ -64,14 +64,25 @@ func initializeApplication(buildInfo handler.BuildInfo) (*Application, error) {
 	schedulerCache := repository.ProvideSchedulerCache(redisClient, configConfig)
 	accountRepository := repository.NewAccountRepository(client, db, schedulerCache)
 	concurrencyService := service.ProvideConcurrencyService(concurrencyCache, accountRepository, configConfig)
-	platformIdentityRepository, err := repository.NewPlatformIdentityRepository(db, configConfig)
+	refreshTokenStore := repository.NewRefreshTokenStore(db)
+	platformIdentityRepository, err := repository.NewPlatformIdentityRepository(db, configConfig, refreshTokenStore)
 	if err != nil {
 		return nil, err
 	}
 	apiKeyService := service.ProvideAPIKeyService(apiKeyRepository, userRepository, groupRepository, userSubscriptionRepository, userGroupRateRepository, apiKeyCache, configConfig, billingCacheService, concurrencyService, platformIdentityRepository)
 	apiKeyAuthCacheInvalidator := service.ProvideAPIKeyAuthCacheInvalidator(apiKeyService)
 	userService := service.NewUserService(userRepository, settingRepository, apiKeyAuthCacheInvalidator, billingCache)
-	authHandler := handler.NewAuthHandler(configConfig, settingService, userService)
+	localSessionService, err := service.NewLocalSessionService(configConfig, userRepository, refreshTokenStore)
+	if err != nil {
+		return nil, err
+	}
+	oidcStateStore := service.NewOIDCStateStore(redisClient)
+	oidcAuthService, err := service.NewOIDCAuthService(configConfig, localSessionService, platformIdentityRepository, oidcStateStore)
+	if err != nil {
+		return nil, err
+	}
+	oidcHandoverStore := service.NewOIDCHandoverStore(redisClient)
+	authHandler := handler.NewAuthHandler(configConfig, settingService, userService, oidcAuthService, localSessionService, oidcHandoverStore)
 	emailCache := repository.NewEmailCache(redisClient)
 	emailService := service.NewEmailService(settingRepository, emailCache)
 	affiliateRepository := repository.NewAffiliateRepository(client, db)
@@ -293,7 +304,7 @@ func initializeApplication(buildInfo handler.BuildInfo) (*Application, error) {
 	geminiCachedContentService := service.ProvideGeminiCachedContentService(geminiCachedContentRepository, geminiMessagesCompatService, configConfig)
 	gatewayHandler := handler.ProvideGatewayHandler(gatewayService, openAIGatewayService, geminiMessagesCompatService, antigravityGatewayService, userService, concurrencyService, billingCacheService, usageService, apiKeyService, usageRecordWorkerPool, errorPassthroughService, contentModerationService, userMessageQueueService, configConfig, settingService, coordinator, geminiCachedContentService)
 	openAIGatewayHandler := handler.ProvideOpenAIGatewayHandler(openAIGatewayService, pluginManager, concurrencyService, billingCacheService, apiKeyService, usageRecordWorkerPool, errorPassthroughService, contentModerationService, opsService, grokQuotaService, configConfig, coordinator, compositeRouteResolver)
-	handlerSettingHandler := handler.ProvideSettingHandler(settingService, buildInfo, notificationEmailService)
+	handlerSettingHandler := handler.ProvideSettingHandler(settingService, buildInfo, notificationEmailService, configConfig)
 	handlerPaymentHandler := handler.NewPaymentHandler(paymentService, paymentConfigService)
 	paymentWebhookHandler := handler.NewPaymentWebhookHandler(paymentService, registry)
 	availableChannelHandler := handler.NewAvailableChannelHandler(channelService, apiKeyService, settingService)
@@ -310,11 +321,14 @@ func initializeApplication(buildInfo handler.BuildInfo) (*Application, error) {
 	batchImageDownloadService := service.NewBatchImageDownloadService(batchImageRepository, accountRepository, batchImageDownloadLimiter, configConfig)
 	batchImageCleanupService := service.ProvideBatchImageCleanupService(batchImageRepository, accountRepository, configConfig)
 	batchImageHandler := handler.ProvideBatchImageHandler(batchImagePublicService, batchImageDownloadService, batchImageCleanupService, openAIGatewayHandler)
+	creditTransferRepository := repository.NewCreditTransferRepository(db)
+	creditTransferService := service.NewCreditTransferService(platformIdentityRepository, creditTransferRepository)
+	string2 := handler.ProvidePlatformServiceKey(configConfig)
+	platformHandler := handler.NewPlatformHandler(platformIdentityRepository, refreshTokenStore, creditTransferService, string2)
 	idempotencyCleanupService := service.ProvideIdempotencyCleanupService(idempotencyRepository, configConfig)
 	openAIQuotaAutoResetService := service.ProvideOpenAIQuotaAutoResetService(accountRepository, openAIQuotaService, rateLimitService, idempotencyCoordinator, auditLogService, settingService, leaderLockCache)
-	handlers := handler.ProvideHandlers(authHandler, userHandler, apiKeyHandler, usageHandler, redeemHandler, subscriptionHandler, announcementHandler, channelMonitorUserHandler, channelMonitorV2Handler, adminHandlers, gatewayHandler, openAIGatewayHandler, handlerSettingHandler, handlerPaymentHandler, paymentWebhookHandler, availableChannelHandler, modelPlazaHandler, asyncImageHandler, batchImageHandler, idempotencyCoordinator, idempotencyCleanupService, openAIQuotaAutoResetService)
-	userBindingRepository := repository.NewUserBindingRepository(client, db, configConfig)
-	supabaseAuthService, err := service.NewSupabaseAuthService(configConfig, platformIdentityRepository, userBindingRepository)
+	handlers := handler.ProvideHandlers(authHandler, userHandler, apiKeyHandler, usageHandler, redeemHandler, subscriptionHandler, announcementHandler, channelMonitorUserHandler, channelMonitorV2Handler, adminHandlers, gatewayHandler, openAIGatewayHandler, handlerSettingHandler, handlerPaymentHandler, paymentWebhookHandler, availableChannelHandler, modelPlazaHandler, asyncImageHandler, batchImageHandler, platformHandler, idempotencyCoordinator, idempotencyCleanupService, openAIQuotaAutoResetService)
+	supabaseAuthService, err := service.NewSupabaseAuthService(configConfig, platformIdentityRepository, localSessionService)
 	if err != nil {
 		return nil, err
 	}

@@ -37,13 +37,13 @@ const routes: RouteRecordRaw[] = [
     }
   },
   {
-    path: '/register',
-    name: 'Register',
-    component: () => import('@/views/auth/RegisterView.vue'),
+    path: '/auth/oidc/callback',
+    name: 'OidcCallback',
+    component: () => import('@/views/auth/OidcCallbackView.vue'),
     meta: {
       requiresAuth: false,
-      title: 'Register',
-      titleKey: 'auth.createAccount'
+      title: 'Sign-in callback',
+      titleKey: 'auth.oidc.completing'
     }
   },
   {
@@ -650,7 +650,7 @@ let authInitialized = false
 const navigationLoading = useNavigationLoadingState()
 // 延迟初始化预加载，传入 router 实例
 let routePrefetch: ReturnType<typeof useRoutePrefetch> | null = null
-const BACKEND_MODE_ALLOWED_PATHS = ['/login', '/register', '/key-usage', '/payment/result', '/payment/airwallex', '/legal', '/auth/wechat/payment/callback']
+const BACKEND_MODE_ALLOWED_PATHS = ['/login', '/auth/oidc/callback', '/key-usage', '/payment/result', '/payment/airwallex', '/legal', '/auth/wechat/payment/callback']
 
 function isBackendModePublicRouteAllowed(path: string): boolean {
   return BACKEND_MODE_ALLOWED_PATHS.some((allowedPath) => path === allowedPath || path.startsWith(`${allowedPath}/`))
@@ -687,8 +687,8 @@ router.beforeEach(async (to, _from, next) => {
 
   // If route doesn't require auth, allow access
   if (!requiresAuth) {
-    // If already authenticated and trying to access login/register, redirect to appropriate dashboard
-    if (authStore.isAuthenticated && (to.path === '/login' || to.path === '/register')) {
+    // If already authenticated and trying to access the login page, redirect to the appropriate dashboard
+    if (authStore.isAuthenticated && to.path === '/login') {
       // In backend mode, non-admin users should NOT be redirected away from login
       // (they are blocked from all protected routes, so redirecting would cause a loop)
       if (appStore.backendModeEnabled && !authStore.isAdmin) {

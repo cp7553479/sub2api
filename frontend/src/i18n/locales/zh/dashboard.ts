@@ -811,6 +811,7 @@ export default {
 
   // Profile
   profile: {
+    accountManagedElsewhere: { title: '账号信息由平台管理', body: '您的邮箱与密码属于平台账号。请在平台修改，下次登录时在此生效。', action: '前往平台账号' },
     title: '个人设置',
     description: '管理您的账户信息和设置',
     accountBalance: '账户余额',

@@ -4,7 +4,7 @@ Vue 3 / TypeScript / Pinia / Vite。平台统一管理账户、密码和会话�
 
 ## 配置
 
-复制 `.env.example` 并设置 `VITE_PLATFORM_API_URL` 为浏览器可访问的平台 API 地址。该 API 提供 `/auth/login`、`signup`、`refresh`、`logout`、`me` 和 `update`；前端构建必须提供此值，不能填写仅容器内部可达的主机名。
+登录经 OIDC 跳转到平台账号授权页，回调与后续请求全部走 sub2api 自己的 `/api/v1`；前端构建不需要任何平台地址，相关配置全部由后端环境变量提供。
 
 业务 API 继续使用 `VITE_API_BASE_URL`（默认 `/api/v1`）。本地开发可通过 `VITE_DEV_PROXY_TARGET` 指向业务后端。公开构建配置中不得放入数据库密码或平台管理密钥。
 

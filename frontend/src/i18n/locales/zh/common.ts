@@ -221,6 +221,16 @@ export default {
     logoutFailed: '退出失败，请重试。',
     emailConfirmation: '请查收邮件以确认账户或邮箱变更。',
     welcomeBack: '欢迎回来',
+    oidc: {
+      intro: '使用平台账号登录',
+      signInWithPlatform: '使用平台账号继续',
+      redirecting: '正在跳转...',
+      startFailed: '无法开始登录，请重试。',
+      completing: '正在登录',
+      exchanging: '正在完成登录...',
+      denied: '登录已取消或未获授权。',
+      failed: '登录未能完成，请重试。'
+    },
     signInToAccount: '登录您的账户以继续',
     signIn: '登录',
     signingIn: '登录中...',

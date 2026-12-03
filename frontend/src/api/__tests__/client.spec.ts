@@ -12,7 +12,6 @@ describe('API Client', () => {
 
   beforeEach(async () => {
     localStorage.clear()
-    vi.stubEnv('VITE_PLATFORM_API_URL', 'https://identity.example.test')
     sessionStorage.clear()
     window.history.replaceState({}, '', '/')
     // 每次测试重新导入以获取干净的模块状态
@@ -23,7 +22,6 @@ describe('API Client', () => {
 
   afterEach(() => {
     vi.restoreAllMocks()
-    vi.unstubAllEnvs()
   })
 
   // --- 请求拦截器 ---

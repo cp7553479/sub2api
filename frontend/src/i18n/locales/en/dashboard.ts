@@ -807,6 +807,7 @@ export default {
 
   // Profile
   profile: {
+    accountManagedElsewhere: { title: 'Account details are managed on the platform', body: 'Your email and password belong to your platform account. Changes are made there and take effect here the next time you sign in.', action: 'Manage platform account' },
     title: 'Profile Settings',
     description: 'Manage your account information and settings',
     accountBalance: 'Account Balance',

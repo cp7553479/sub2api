@@ -2278,12 +2278,12 @@ func refreshOpenAIWSTurnBillingAPIKey(ctx context.Context, lookup openAIWSTurnAP
 	return &turnKey, nil
 }
 
-// isPlatformIdentityRejectedError 判定错误是否为平台对身份的明确拒绝（停用、
-// 注销、会话吊销或 token 无效），区别于依赖暂不可用等临时失败。
+// isPlatformIdentityRejectedError 判定错误是否为对身份的明确拒绝（停用、注销、
+// 平台撤销访问或会话无效），区别于依赖暂不可用等临时失败。
 func isPlatformIdentityRejectedError(err error) bool {
 	return errors.Is(err, service.ErrPlatformDisabled) ||
 		errors.Is(err, service.ErrPlatformIdentity) ||
-		errors.Is(err, service.ErrPlatformSession) ||
+		errors.Is(err, service.ErrPlatformRevoked) ||
 		errors.Is(err, service.ErrPlatformToken)
 }
 

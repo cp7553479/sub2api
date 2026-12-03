@@ -67,7 +67,9 @@ func ProvideSchedulerCache(rdb *redis.Client, cfg *config.Config) service.Schedu
 var ProviderSet = wire.NewSet(
 	NewUserRepository,
 	NewUserBindingRepository,
+	NewRefreshTokenStore,
 	NewPlatformIdentityRepository,
+	NewCreditTransferRepository,
 	NewAPIKeyRepository,
 	NewGroupRepository,
 	NewAdminGroupRepository,

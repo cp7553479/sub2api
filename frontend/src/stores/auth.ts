@@ -1,7 +1,7 @@
 import { defineStore } from 'pinia'
 import { ref, computed, readonly } from 'vue'
 import { authAPI, type LoginResponse } from '@/api'
-import type { User, LoginRequest, RegisterRequest, AuthResponse } from '@/types'
+import type { User } from '@/types'
 
 const AUTO_REFRESH_INTERVAL = 60_000
 const TOKEN_REFRESH_BUFFER = 120_000
@@ -86,43 +86,44 @@ export const useAuthStore = defineStore('auth', () => {
     }
   }
 
-  function setAuthFromResponse(response: AuthResponse): void {
+  function setAuthFromResponse(response: LoginResponse): void {
     applyUser(response.user)
     startRefresh()
   }
 
-  async function login(credentials: LoginRequest): Promise<LoginResponse> {
+  // 登录 = 跳转到平台授权页（OIDC）。回调由 completeLogin 完成。
+  async function startLogin(): Promise<void> {
+    clearAuth()
+    const authorizeUrl = await authAPI.getLoginRedirect()
+    window.location.assign(authorizeUrl)
+  }
+
+  async function completeLogin(code: string): Promise<User> {
     clearAuth()
     try {
-      const response = await authAPI.login(credentials)
+      const response = await authAPI.completeLogin(code)
       setAuthFromResponse(response)
-      return response
+      return user.value as User
     } catch (error) {
       clearAuth()
       throw error
     }
   }
 
-  async function register(credentials: RegisterRequest): Promise<User | null> {
-    clearAuth()
-    try {
-      const response = await authAPI.register(credentials)
-      if ('requires_email_confirmation' in response) return null
-      setAuthFromResponse(response)
-      return user.value
-    } catch (error) {
-      clearAuth()
-      throw error
-    }
-  }
-
+  // 退出总是清本地状态并视为成功：服务端撤销失败也不能留下可操作的已登录界面，
+  // 也不该让调用方因异常而停在原页面。撤销失败只记一条不含凭证的警告。
   async function logout(): Promise<void> {
-    await authAPI.logout()
-    clearAuth()
+    try {
+      await authAPI.logout()
+    } catch {
+      console.warn('Server-side session revocation did not complete; the local session was still cleared.')
+    } finally {
+      clearAuth()
+    }
   }
 
   return {
     user, token, runMode: readonly(runMode), isAuthenticated, isAdmin, isSimpleMode,
-    login, register, logout, checkAuth, refreshUser
+    startLogin, completeLogin, logout, checkAuth, refreshUser
   }
 })

@@ -164,9 +164,10 @@ func ProvideSystemHandler(updateService *service.UpdateService, lockService *ser
 }
 
 // ProvideSettingHandler creates SettingHandler with version from BuildInfo
-func ProvideSettingHandler(settingService *service.SettingService, buildInfo BuildInfo, notificationEmailService *service.NotificationEmailService) *SettingHandler {
+func ProvideSettingHandler(settingService *service.SettingService, buildInfo BuildInfo, notificationEmailService *service.NotificationEmailService, cfg *config.Config) *SettingHandler {
 	h := NewSettingHandler(settingService, buildInfo.Version)
 	h.SetNotificationEmailService(notificationEmailService)
+	h.SetPlatformAccountURL(cfg.Supabase.PlatformSiteURL)
 	return h
 }
 
@@ -198,12 +199,14 @@ func ProvideHandlers(
 	modelPlazaHandler *ModelPlazaHandler,
 	asyncImageHandler *AsyncImageHandler,
 	batchImageHandler *BatchImageHandler,
+	platformHandler *PlatformHandler,
 	_ *service.IdempotencyCoordinator,
 	_ *service.IdempotencyCleanupService,
 	_ *service.OpenAIQuotaAutoResetService,
 ) *Handlers {
 	return &Handlers{
 		Auth:             authHandler,
+		Platform:         platformHandler,
 		User:             userHandler,
 		APIKey:           apiKeyHandler,
 		Usage:            usageHandler,
@@ -225,10 +228,17 @@ func ProvideHandlers(
 	}
 }
 
+// ProvidePlatformServiceKey 把平台服务密钥交给内部端点 handler（仅此一处使用）。
+func ProvidePlatformServiceKey(cfg *config.Config) string {
+	return cfg.Supabase.PlatformServiceKey
+}
+
 // ProviderSet is the Wire provider set for all handlers
 var ProviderSet = wire.NewSet(
 	// Top-level handlers
 	NewAuthHandler,
+	NewPlatformHandler,
+	ProvidePlatformServiceKey,
 	NewUserHandler,
 	NewAPIKeyHandler,
 	NewUsageHandler,

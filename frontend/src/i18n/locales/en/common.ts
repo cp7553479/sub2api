@@ -221,6 +221,16 @@ export default {
     logoutFailed: 'Sign out failed. Please try again.',
     emailConfirmation: 'Check your email to confirm your account or email change.',
     welcomeBack: 'Welcome Back',
+    oidc: {
+      intro: 'Sign in with your platform account',
+      signInWithPlatform: 'Continue with platform account',
+      redirecting: 'Redirecting...',
+      startFailed: 'Could not start sign-in. Please try again.',
+      completing: 'Signing you in',
+      exchanging: 'Completing sign-in...',
+      denied: 'Sign-in was cancelled or access was not granted.',
+      failed: 'Sign-in could not be completed. Please try again.'
+    },
     signInToAccount: 'Sign in to your account to continue',
     signIn: 'Sign In',
     signingIn: 'Signing in...',

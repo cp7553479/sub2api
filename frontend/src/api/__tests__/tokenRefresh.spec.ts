@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import axios from 'axios'
 
+// 刷新只有 postRefresh 一个网络出口，且刻意使用裸 axios（不经过 401 拦截器）。
 vi.mock('axios', () => ({
   default: {
     post: vi.fn()
@@ -30,7 +31,7 @@ function refreshedResponse() {
 describe('refreshAuthTokens', () => {
   beforeEach(() => {
     localStorage.clear()
-    vi.stubEnv('VITE_PLATFORM_API_URL', 'https://identity.example.test')
+    vi.stubEnv('VITE_API_BASE_URL', '')
     mockedPost.mockReset()
     vi.resetModules()
     Object.defineProperty(navigator, 'locks', {
@@ -58,7 +59,7 @@ describe('refreshAuthTokens', () => {
     const second = refreshAuthTokens({ failedAccessToken: 'old-access' })
 
     expect(mockedPost).toHaveBeenCalledTimes(1)
-    expect(mockedPost).toHaveBeenCalledWith('https://identity.example.test/auth/refresh', { refresh_token: 'old-refresh' }, expect.any(Object))
+    expect(mockedPost).toHaveBeenCalledWith('/api/v1/auth/refresh', { refresh_token: 'old-refresh' }, expect.any(Object))
     resolveRequest(refreshedResponse())
 
     await expect(first).resolves.toMatchObject({ access_token: 'new-access' })

@@ -71,6 +71,7 @@ type Config struct {
 	Security                SecurityConfig                `mapstructure:"security"`
 	Billing                 BillingConfig                 `mapstructure:"billing"`
 	Database                DatabaseConfig                `mapstructure:"database"`
+	JWT                     JWTConfig                     `mapstructure:"jwt"`
 	Supabase                SupabaseConfig                `mapstructure:"supabase"`
 	Redis                   RedisConfig                   `mapstructure:"redis"`
 	Ops                     OpsConfig                     `mapstructure:"ops"`
@@ -1251,20 +1252,48 @@ type DatabaseConfig struct {
 	UserPlatformQuotaFlushBatchSize int `mapstructure:"user_platform_quota_flush_batch_size"`
 }
 
-// SupabaseConfig describes the sole identity provider and its read-only database bridge.
+// JWTConfig signs sub2api's own login sessions (SPEC §9). Independent of every platform key.
+type JWTConfig struct {
+	Secret                   string `mapstructure:"secret"`
+	AccessTokenExpireMinutes int    `mapstructure:"access_token_expire_minutes"`
+	RefreshTokenExpireDays   int    `mapstructure:"refresh_token_expire_days"`
+}
+
+func (c *JWTConfig) Validate() error {
+	if len(strings.TrimSpace(c.Secret)) < 32 {
+		return fmt.Errorf("jwt.secret must be at least 32 bytes")
+	}
+	if c.AccessTokenExpireMinutes < 1 || c.AccessTokenExpireMinutes > 720 {
+		return fmt.Errorf("jwt.access_token_expire_minutes must be between 1 and 720")
+	}
+	if c.RefreshTokenExpireDays < 1 || c.RefreshTokenExpireDays > 90 {
+		return fmt.Errorf("jwt.refresh_token_expire_days must be between 1 and 90")
+	}
+	return nil
+}
+
+// SupabaseConfig: the platform is only an OIDC identity provider plus a permission/credit API.
+// sub2api never verifies platform tokens and never reads auth.* or app_users.
 type SupabaseConfig struct {
-	Issuer                     string `mapstructure:"issuer"`
-	Audience                   string `mapstructure:"audience"`
-	JWKSURL                    string `mapstructure:"jwks_url"`
-	BridgeSchema               string `mapstructure:"bridge_schema"`
-	APIURL                     string `mapstructure:"api_url"`
-	JWKSCacheTTLSeconds        int    `mapstructure:"jwks_cache_ttl_seconds"`
-	JWKSRefreshIntervalSeconds int    `mapstructure:"jwks_refresh_interval_seconds"`
-	HTTPTimeoutSeconds         int    `mapstructure:"http_timeout_seconds"`
+	// OIDC client (confidential). Issuer is the platform OIDC issuer; discovery is fetched from it.
+	Issuer       string `mapstructure:"issuer"`
+	ClientID     string `mapstructure:"client_id"`
+	ClientSecret string `mapstructure:"client_secret"`
+	RedirectURL  string `mapstructure:"redirect_url"`
+	// Platform internal API (permission snapshots); reachable only inside the Docker network.
+	PlatformAPIURL     string `mapstructure:"platform_api_url"`
+	PlatformServiceKey string `mapstructure:"platform_service_key"`
+	// PlatformSiteURL is where users manage their platform account (email/password). Optional; empty hides the link.
+	PlatformSiteURL string `mapstructure:"platform_site_url"`
+	// PermissionSnapshotTTL bounds how long a cached session/key may trust a platform snapshot.
+	PermissionSnapshotTTLSeconds int `mapstructure:"permission_snapshot_ttl_seconds"`
+	// BridgeSchema locates the platform-owned cleanup trigger checked at startup.
+	BridgeSchema       string `mapstructure:"bridge_schema"`
+	HTTPTimeoutSeconds int    `mapstructure:"http_timeout_seconds"`
 }
 
 func (s *SupabaseConfig) Validate() error {
-	for name, value := range map[string]string{"issuer": s.Issuer, "jwks_url": s.JWKSURL, "api_url": s.APIURL} {
+	for name, value := range map[string]string{"issuer": s.Issuer, "redirect_url": s.RedirectURL, "platform_api_url": s.PlatformAPIURL} {
 		if value == "" {
 			return fmt.Errorf("supabase.%s is required", name)
 		}
@@ -1272,17 +1301,27 @@ func (s *SupabaseConfig) Validate() error {
 			return fmt.Errorf("supabase.%s: %w", name, err)
 		}
 	}
-	if strings.TrimSpace(s.Audience) == "" {
-		return fmt.Errorf("supabase.audience is required")
+	if s.Issuer != strings.TrimSuffix(s.Issuer, "/") {
+		return fmt.Errorf("supabase.issuer must not end with a slash")
+	}
+	for name, value := range map[string]string{"client_id": s.ClientID, "client_secret": s.ClientSecret, "platform_service_key": s.PlatformServiceKey} {
+		if strings.TrimSpace(value) == "" {
+			return fmt.Errorf("supabase.%s is required", name)
+		}
+	}
+	if len(s.PlatformServiceKey) < 32 {
+		return fmt.Errorf("supabase.platform_service_key must be at least 32 bytes")
 	}
 	if err := ValidateSchemaName(s.BridgeSchema); err != nil {
 		return fmt.Errorf("supabase.bridge_schema: %w", err)
 	}
-	if s.JWKSCacheTTLSeconds < 1 || s.JWKSCacheTTLSeconds > 3600 {
-		return fmt.Errorf("supabase.jwks_cache_ttl_seconds must be between 1 and 3600")
+	if s.PlatformSiteURL != "" {
+		if err := ValidateAbsoluteHTTPURL(s.PlatformSiteURL); err != nil {
+			return fmt.Errorf("supabase.platform_site_url: %w", err)
+		}
 	}
-	if s.JWKSRefreshIntervalSeconds < 1 || s.JWKSRefreshIntervalSeconds > s.JWKSCacheTTLSeconds {
-		return fmt.Errorf("supabase.jwks_refresh_interval_seconds must be between 1 and jwks_cache_ttl_seconds")
+	if s.PermissionSnapshotTTLSeconds < 10 || s.PermissionSnapshotTTLSeconds > 3600 {
+		return fmt.Errorf("supabase.permission_snapshot_ttl_seconds must be between 10 and 3600")
 	}
 	if s.HTTPTimeoutSeconds < 1 || s.HTTPTimeoutSeconds > 30 {
 		return fmt.Errorf("supabase.http_timeout_seconds must be between 1 and 30")
@@ -1817,13 +1856,19 @@ func setDefaults() {
 	viper.SetDefault("database.sslmode", "prefer")
 	viper.SetDefault("database.schema", "sub2api")
 	viper.SetDefault("database.extensions_schema", "extensions")
+	// 空字符串默认值让 AutomaticEnv 能接管对应环境变量（缺失即启动失败）
+	viper.SetDefault("jwt.secret", "")
+	viper.SetDefault("jwt.access_token_expire_minutes", 60)
+	viper.SetDefault("jwt.refresh_token_expire_days", 30)
 	viper.SetDefault("supabase.issuer", "")
-	viper.SetDefault("supabase.audience", "authenticated")
-	viper.SetDefault("supabase.jwks_url", "")
+	viper.SetDefault("supabase.client_id", "")
+	viper.SetDefault("supabase.client_secret", "")
+	viper.SetDefault("supabase.redirect_url", "")
+	viper.SetDefault("supabase.platform_api_url", "")
+	viper.SetDefault("supabase.platform_service_key", "")
+	viper.SetDefault("supabase.platform_site_url", "")
+	viper.SetDefault("supabase.permission_snapshot_ttl_seconds", 60)
 	viper.SetDefault("supabase.bridge_schema", "sub2api_platform")
-	viper.SetDefault("supabase.api_url", "")
-	viper.SetDefault("supabase.jwks_cache_ttl_seconds", 300)
-	viper.SetDefault("supabase.jwks_refresh_interval_seconds", 10)
 	viper.SetDefault("supabase.http_timeout_seconds", 5)
 	viper.SetDefault("database.max_open_conns", 256)
 	viper.SetDefault("database.max_idle_conns", 128)
