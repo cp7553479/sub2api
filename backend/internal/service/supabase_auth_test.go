@@ -113,9 +113,13 @@ func (p *snapshotPlatform) RequireBusinessUser(context.Context, int64) (*Supabas
 	return &id, nil
 }
 
-func (p *snapshotPlatform) GetUser(context.Context, uuid.UUID) (*SupabaseIdentity, error) {
+// GetUser 与真实仓储一致：只按请求的平台 UUID 返回，查不到即视为身份不存在。
+func (p *snapshotPlatform) GetUser(_ context.Context, uid uuid.UUID) (*SupabaseIdentity, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.err != nil || uid != p.identity.UserID {
+		return nil, ErrPlatformIdentity
+	}
 	id := p.identity
 	return &id, nil
 }
