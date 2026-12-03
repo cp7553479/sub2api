@@ -22,7 +22,6 @@ var (
 	ErrPlatformIdentity = infraerrors.Unauthorized("USER_NOT_FOUND", "User does not exist")
 	ErrPlatformDisabled = infraerrors.Forbidden("USER_DISABLED", "Account is disabled")
 	ErrPlatformRevoked  = infraerrors.Unauthorized("ACCESS_REVOKED", "Platform access was revoked")
-	ErrNotBound         = infraerrors.Conflict("PLATFORM_MANAGED", "Role and status of platform-bound users are managed by the platform")
 )
 
 type SupabaseIdentity struct {
@@ -57,7 +56,7 @@ type SupabaseAuthService struct {
 	cfg          config.SupabaseConfig
 	platform     PlatformIdentityRepository
 	sessions     *LocalSessionService
-	client       *http.Client
+	refresher    *SnapshotRefresher
 	nowFn        func() time.Time
 	refreshAfter time.Duration
 }
@@ -71,7 +70,7 @@ func NewSupabaseAuthService(cfg *config.Config, platform PlatformIdentityReposit
 	}
 	return &SupabaseAuthService{
 		cfg: cfg.Supabase, platform: platform, sessions: sessions,
-		client:       &http.Client{Timeout: time.Duration(cfg.Supabase.HTTPTimeoutSeconds) * time.Second},
+		refresher:    newSnapshotRefresher(cfg, platform),
 		nowFn:        time.Now,
 		refreshAfter: time.Duration(cfg.Supabase.PermissionSnapshotTTLSeconds) * time.Second,
 	}, nil
@@ -133,7 +132,7 @@ func (s *SupabaseAuthService) recheck(ctx context.Context, identity *SupabaseIde
 	if s.refreshAfter <= 0 || s.now().Sub(*identity.SnapshotAt) < s.refreshAfter {
 		return identity, nil
 	}
-	snapshot, err := s.fetchSnapshot(ctx, identity.UserID)
+	snapshot, err := s.refresher.Fetch(ctx, identity.UserID)
 	if err != nil {
 		if errors.Is(err, errPlatformUnreachable) {
 			return identity, nil
@@ -145,13 +144,29 @@ func (s *SupabaseAuthService) recheck(ctx context.Context, identity *SupabaseIde
 
 var errPlatformUnreachable = errors.New("platform unreachable")
 
-func (s *SupabaseAuthService) fetchSnapshot(ctx context.Context, uid uuid.UUID) (*PermissionSnapshot, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("%s/platform/permissions/sub2api/%s", s.cfg.PlatformAPIURL, uid), nil)
+// SnapshotRefresher 向平台取某用户的当前权限快照并落地。
+// - Fetch：平台明确答复（含「无权限」）→ 快照；4xx → ErrPlatformToken（配置类错误）；网络/5xx/畸形响应 → 服务不可用。
+// - Apply：Fetch 成功后交给仓储落地；平台暂不可用时原样返回该错误，绝不把取不到快照当成无权限。
+type SnapshotRefresher struct {
+	cfg      config.SupabaseConfig
+	platform PlatformIdentityRepository
+	client   *http.Client
+}
+
+func newSnapshotRefresher(cfg *config.Config, platform PlatformIdentityRepository) *SnapshotRefresher {
+	return &SnapshotRefresher{
+		cfg: cfg.Supabase, platform: platform,
+		client: &http.Client{Timeout: time.Duration(cfg.Supabase.HTTPTimeoutSeconds) * time.Second},
+	}
+}
+
+func (r *SnapshotRefresher) Fetch(ctx context.Context, uid uuid.UUID) (*PermissionSnapshot, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("%s/platform/permissions/sub2api/%s", r.cfg.PlatformAPIURL, uid), nil)
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Authorization", "Bearer "+s.cfg.PlatformServiceKey)
-	res, err := s.client.Do(req)
+	req.Header.Set("Authorization", "Bearer "+r.cfg.PlatformServiceKey)
+	res, err := r.client.Do(req)
 	if err != nil {
 		return nil, errPlatformUnreachable
 	}
@@ -164,7 +179,7 @@ func (s *SupabaseAuthService) fetchSnapshot(ctx context.Context, uid uuid.UUID) 
 		return nil, errPlatformUnreachable
 	}
 	// 平台响应 = {permissions:{access,admin}, version}（SPEC §5 /platform/permissions）。
-	// 结构不符一律视为暂不可用，绝不能把解析失败当成「无权限」。
+	// 无角色时 permissions 为空集，即全 false。结构不符一律视为暂不可用，绝不能把解析失败当成「无权限」。
 	var reply struct {
 		Permissions struct {
 			Access bool `json:"access"`
@@ -179,12 +194,20 @@ func (s *SupabaseAuthService) fetchSnapshot(ctx context.Context, uid uuid.UUID) 
 	return &PermissionSnapshot{Access: reply.Permissions.Access, Admin: reply.Permissions.Admin, Version: reply.Version}, nil
 }
 
+func (r *SnapshotRefresher) Apply(ctx context.Context, uid uuid.UUID) (*SupabaseIdentity, error) {
+	snapshot, err := r.Fetch(ctx, uid)
+	if err != nil {
+		if errors.Is(err, errPlatformUnreachable) {
+			return nil, infraerrors.ServiceUnavailable("PLATFORM_UNAVAILABLE", "Cannot reach the platform permission service").WithCause(err)
+		}
+		return nil, err
+	}
+	return r.platform.StoreSnapshot(ctx, uid, snapshot)
+}
+
 func (s *SupabaseAuthService) now() time.Time {
 	if s.nowFn != nil {
 		return s.nowFn()
 	}
 	return time.Now()
 }
-
-// AccessTokenTTL reports the local access token lifetime for clients.
-func (s *SupabaseAuthService) AccessTokenTTL() time.Duration { return s.sessions.accessTokenTTL() }

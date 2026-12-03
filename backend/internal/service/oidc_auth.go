@@ -22,7 +22,7 @@ import (
 )
 
 // OIDC 登录（SPEC §9）：平台是唯一身份提供方。这里只从 ID token 取 iss + sub，
-// 然后用本地会话登录已存在的绑定用户；不创建用户、不保存任何平台凭据。
+// 然后用本地会话登录已被平台授予 access 的用户；不保存任何平台凭据。
 
 const (
 	oidcStateTTL    = 10 * time.Minute
@@ -31,9 +31,9 @@ const (
 )
 
 var (
-	ErrOIDCState     = infraerrors.Unauthorized("OIDC_STATE_INVALID", "Login state is invalid or expired")
-	ErrOIDCExchange  = infraerrors.Unauthorized("OIDC_EXCHANGE_FAILED", "Could not sign in with the platform account")
-	ErrOIDCNotLinked = infraerrors.Forbidden("USER_NOT_LINKED", "This platform account is not linked to a user")
+	ErrOIDCState         = infraerrors.Unauthorized("OIDC_STATE_INVALID", "Login state is invalid or expired")
+	ErrOIDCExchange      = infraerrors.Unauthorized("OIDC_EXCHANGE_FAILED", "Could not sign in with the platform account")
+	ErrOIDCNotAuthorized = infraerrors.Forbidden("USER_NOT_AUTHORIZED", "This platform account has not been granted access")
 )
 
 // OIDCStateStore 保存一次性的 state → nonce|code_verifier（生产为 Redis，测试为内存）。
@@ -63,13 +63,14 @@ func (s redisOIDCState) Take(ctx context.Context, state string) (string, error) 
 }
 
 type OIDCAuthService struct {
-	cfg      config.SupabaseConfig
-	sessions *LocalSessionService
-	platform PlatformIdentityRepository
-	states   OIDCStateStore
-	conf     oauth2.Config
-	verify   func(ctx context.Context, rawIDToken string) (*oidc.IDToken, error)
-	exchange func(ctx context.Context, code, codeVerifier string) (*oauth2.Token, error)
+	cfg       config.SupabaseConfig
+	sessions  *LocalSessionService
+	platform  PlatformIdentityRepository
+	refresher *SnapshotRefresher
+	states    OIDCStateStore
+	conf      oauth2.Config
+	verify    func(ctx context.Context, rawIDToken string) (*oidc.IDToken, error)
+	exchange  func(ctx context.Context, code, codeVerifier string) (*oauth2.Token, error)
 }
 
 func NewOIDCAuthService(cfg *config.Config, sessions *LocalSessionService, platform PlatformIdentityRepository, states OIDCStateStore) (*OIDCAuthService, error) {
@@ -87,6 +88,7 @@ func NewOIDCAuthService(cfg *config.Config, sessions *LocalSessionService, platf
 	}
 	s := &OIDCAuthService{
 		cfg: cfg.Supabase, sessions: sessions, platform: platform, states: states,
+		refresher: newSnapshotRefresher(cfg, platform),
 		conf: oauth2.Config{
 			ClientID: cfg.Supabase.ClientID, ClientSecret: cfg.Supabase.ClientSecret,
 			Endpoint: provider.Endpoint(), RedirectURL: cfg.Supabase.RedirectURL, Scopes: []string{oidcScope},
@@ -169,17 +171,20 @@ func (s *OIDCAuthService) Complete(ctx context.Context, code, state string) (*Lo
 	if err != nil || sub == uuid.Nil {
 		return nil, ErrOIDCExchange
 	}
-	// 登录准入：只登录已绑定、active 的用户；绝不在此创建用户。
+	// 登录准入：只登录平台已授予 access 的 active 用户。用户本身由平台在授予 access 时开通，
+	// 这里不创建用户；若该身份从未被平台确认过（例如角色刚分配、推送未到），登录时向平台取一次。
 	identity, err := s.platform.GetUser(ctx, sub)
-	if err != nil {
-		return nil, ErrOIDCNotLinked
+	if err != nil || identity.SnapshotAt == nil {
+		identity, err = s.refresher.Apply(ctx, sub)
+		if err != nil {
+			if errors.Is(err, ErrPlatformIdentity) {
+				return nil, ErrOIDCNotAuthorized
+			}
+			return nil, err
+		}
 	}
-	if identity.Status != StatusActive {
-		return nil, ErrPlatformDisabled
+	if identity.Status != StatusActive || identity.SnapshotAt == nil {
+		return nil, ErrOIDCNotAuthorized
 	}
-	user, err := s.sessions.users.GetByID(ctx, identity.BusinessID)
-	if err != nil {
-		return nil, ErrOIDCNotLinked
-	}
-	return s.sessions.Issue(ctx, user)
+	return s.sessions.Issue(ctx, &User{ID: identity.BusinessID, SupabaseUserID: sub.String(), Email: identity.Email})
 }

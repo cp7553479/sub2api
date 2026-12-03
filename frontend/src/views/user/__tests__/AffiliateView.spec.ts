@@ -109,7 +109,7 @@ describe('AffiliateView', () => {
     expect(copyToClipboard).toHaveBeenNthCalledWith(1, affiliateCode, 'affiliate.codeCopied')
     expect(copyToClipboard).toHaveBeenNthCalledWith(
       2,
-      `${window.location.origin}/register?aff=${encodeURIComponent(affiliateCode)}`,
+      `${window.location.origin}/login`,
       'affiliate.linkCopied',
     )
   })

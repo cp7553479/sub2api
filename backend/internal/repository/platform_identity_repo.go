@@ -17,9 +17,10 @@ import (
 // 平台身份的本地落地（SPEC §9）：sub2api 不再读取 auth.* / app_users / 桥接视图。
 // 已绑定用户的 role/status/permission_version 由平台快照写入；本仓储只读写本地 users 表。
 type platformIdentityRepository struct {
-	db         *sql.DB
-	sessions   service.RefreshTokenStore
-	usersTable string
+	db            *sql.DB
+	sessions      service.RefreshTokenStore
+	usersTable    string
+	platformUsers string // 平台只读桥 platform_users：开通用户时按 UUID 取当前邮箱
 }
 
 var _ service.PlatformIdentityRepository = (*platformIdentityRepository)(nil)
@@ -55,7 +56,11 @@ func NewPlatformIdentityRepository(db *sql.DB, cfg *config.Config, sessions serv
 	if !ready {
 		return nil, fmt.Errorf("platform identity cleanup does not satisfy the required trigger, role and search_path contract")
 	}
-	return &platformIdentityRepository{db: db, sessions: sessions, usersTable: pq.QuoteIdentifier(cfg.Database.Schema) + ".users"}, nil
+	return &platformIdentityRepository{
+		db: db, sessions: sessions,
+		usersTable:    pq.QuoteIdentifier(cfg.Database.Schema) + ".users",
+		platformUsers: pq.QuoteIdentifier(cfg.Supabase.BridgeSchema) + ".platform_users",
+	}, nil
 }
 
 const identityColumns = `supabase_user_id, email, status, (role = 'admin'), id, permission_version`
@@ -82,7 +87,7 @@ func (r *platformIdentityRepository) GetUser(ctx context.Context, userID uuid.UU
 	return scanIdentity(r.db.QueryRowContext(ctx, `SELECT `+identityColumns+` FROM `+r.usersTable+` WHERE supabase_user_id=$1 AND deleted_at IS NULL`, userID))
 }
 
-// RequireBusinessUser 不存在/未绑定 → 401；已软删 → 401；停用 → 403。
+// RequireBusinessUser 不存在/未绑定/已软删 → 401；停用 → 403。
 func (r *platformIdentityRepository) RequireBusinessUser(ctx context.Context, userID int64) (*service.SupabaseIdentity, error) {
 	identity, err := scanIdentity(r.db.QueryRowContext(ctx, `SELECT `+identityColumns+` FROM `+r.usersTable+` WHERE id=$1 AND supabase_user_id IS NOT NULL AND deleted_at IS NULL`, userID))
 	if err != nil {
@@ -94,33 +99,63 @@ func (r *platformIdentityRepository) RequireBusinessUser(ctx context.Context, us
 	return identity, nil
 }
 
-// StoreSnapshot 落地平台明确答复：role/status 以快照为准；缺 access 即停用并撤销全部会话。
+// StoreSnapshot 落地平台的明确答复，并保证重复下发结果一致：
+//   - 授予 access：开通（或恢复）该 UUID 的业务用户，邮箱取自平台只读桥，role 以快照为准。
+//   - 撤销 access：停用已存在的用户并撤销其全部会话；从未开通的身份不建行。
+//   - 管理员权限被收回：同样撤销会话，使已签发的管理会话立即失效。
+//
+// 平台身份不存在/未激活、或该 UUID 已软删时没有可开通的对象。这是既定结局而不是错误，
+// 按幂等成功返回（保持停用）——报告为 4xx 会让平台把这次同步永久标记为失败。
 func (r *platformIdentityRepository) StoreSnapshot(ctx context.Context, userID uuid.UUID, snapshot *service.PermissionSnapshot) (*service.SupabaseIdentity, error) {
 	if snapshot == nil {
 		return nil, fmt.Errorf("snapshot is required")
 	}
-	status := service.StatusActive
-	if !snapshot.Access {
-		status = service.StatusDisabled
-	}
-	role := service.RoleUser
+	role, status := service.RoleUser, service.StatusDisabled
 	if snapshot.Admin {
 		role = service.RoleAdmin
 	}
-	var businessID int64
-	err := r.db.QueryRowContext(ctx, `UPDATE `+r.usersTable+`
-		SET role=$2, status=$3, permission_version=now()
-		WHERE supabase_user_id=$1 AND deleted_at IS NULL RETURNING id`, userID, role, status).Scan(&businessID)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, service.ErrPlatformIdentity
+	if snapshot.Access {
+		status = service.StatusActive
 	}
+	if snapshot.Access {
+		var businessID int64
+		err := r.db.QueryRowContext(ctx, `INSERT INTO `+r.usersTable+` (supabase_user_id, email, role, status, permission_version)
+			SELECT p.supabase_user_id, p.email, $2, $3, now() FROM `+r.platformUsers+` p
+			WHERE p.supabase_user_id=$1 AND p.status='active'
+			ON CONFLICT (supabase_user_id) DO UPDATE
+			SET email = EXCLUDED.email, role = EXCLUDED.role, status = EXCLUDED.status, permission_version = now(), updated_at = now()
+			WHERE `+r.usersTable+`.deleted_at IS NULL
+			RETURNING id`, userID, role, status).Scan(&businessID)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return nil, infraerrors.ServiceUnavailable("PLATFORM_UNAVAILABLE", "Cannot store platform permission snapshot").WithCause(err)
+		}
+		identity, err := r.GetUser(ctx, userID)
+		if errors.Is(err, service.ErrPlatformIdentity) {
+			return &service.SupabaseIdentity{UserID: userID, Status: status, SnapshotAt: ptrTime(time.Now())}, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		if !snapshot.Admin && r.sessions != nil {
+			_ = r.sessions.RevokeUser(ctx, businessID)
+		}
+		return identity, nil
+	}
+	result, err := r.db.ExecContext(ctx, `UPDATE `+r.usersTable+`
+		SET role=$2, status=$3, permission_version=now(), updated_at=now()
+		WHERE supabase_user_id=$1 AND deleted_at IS NULL`, userID, role, status)
 	if err != nil {
 		return nil, infraerrors.ServiceUnavailable("PLATFORM_UNAVAILABLE", "Cannot store platform permission snapshot").WithCause(err)
 	}
-	if !snapshot.Access && r.sessions != nil {
-		_ = r.sessions.RevokeUser(ctx, businessID)
+	if affected, _ := result.RowsAffected(); affected > 0 && r.sessions != nil {
+		if identity, getErr := r.GetUser(ctx, userID); getErr == nil {
+			_ = r.sessions.RevokeUser(ctx, identity.BusinessID)
+		}
 	}
-	return r.GetUser(ctx, userID)
+	if identity, getErr := r.GetUser(ctx, userID); getErr == nil {
+		return identity, nil
+	}
+	return &service.SupabaseIdentity{UserID: userID, Status: status, SnapshotAt: ptrTime(time.Now())}, nil
 }
 
 func (r *platformIdentityRepository) FirstAdminEmail(ctx context.Context) (string, error) {

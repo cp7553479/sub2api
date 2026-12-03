@@ -76,13 +76,17 @@ func initializeApplication(buildInfo handler.BuildInfo) (*Application, error) {
 	if err != nil {
 		return nil, err
 	}
+	supabaseAuthService, err := service.NewSupabaseAuthService(configConfig, platformIdentityRepository, localSessionService)
+	if err != nil {
+		return nil, err
+	}
 	oidcStateStore := service.NewOIDCStateStore(redisClient)
 	oidcAuthService, err := service.NewOIDCAuthService(configConfig, localSessionService, platformIdentityRepository, oidcStateStore)
 	if err != nil {
 		return nil, err
 	}
 	oidcHandoverStore := service.NewOIDCHandoverStore(redisClient)
-	authHandler := handler.NewAuthHandler(configConfig, settingService, userService, oidcAuthService, localSessionService, oidcHandoverStore)
+	authHandler := handler.NewAuthHandler(configConfig, settingService, userService, supabaseAuthService, oidcAuthService, localSessionService, oidcHandoverStore)
 	emailCache := repository.NewEmailCache(redisClient)
 	emailService := service.NewEmailService(settingRepository, emailCache)
 	affiliateRepository := repository.NewAffiliateRepository(client, db)
@@ -328,10 +332,6 @@ func initializeApplication(buildInfo handler.BuildInfo) (*Application, error) {
 	idempotencyCleanupService := service.ProvideIdempotencyCleanupService(idempotencyRepository, configConfig)
 	openAIQuotaAutoResetService := service.ProvideOpenAIQuotaAutoResetService(accountRepository, openAIQuotaService, rateLimitService, idempotencyCoordinator, auditLogService, settingService, leaderLockCache)
 	handlers := handler.ProvideHandlers(authHandler, userHandler, apiKeyHandler, usageHandler, redeemHandler, subscriptionHandler, announcementHandler, channelMonitorUserHandler, channelMonitorV2Handler, adminHandlers, gatewayHandler, openAIGatewayHandler, handlerSettingHandler, handlerPaymentHandler, paymentWebhookHandler, availableChannelHandler, modelPlazaHandler, asyncImageHandler, batchImageHandler, platformHandler, idempotencyCoordinator, idempotencyCleanupService, openAIQuotaAutoResetService)
-	supabaseAuthService, err := service.NewSupabaseAuthService(configConfig, platformIdentityRepository, localSessionService)
-	if err != nil {
-		return nil, err
-	}
 	jwtAuthMiddleware := middleware.NewJWTAuthMiddleware(supabaseAuthService, userService)
 	optionalJWTAuthMiddleware := middleware.NewOptionalJWTAuthMiddleware(supabaseAuthService, userService)
 	adminAuthMiddleware := middleware.NewAdminAuthMiddleware(supabaseAuthService, userService)

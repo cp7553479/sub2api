@@ -35,14 +35,6 @@ export function clearAuthToken(): void {
   }
 }
 
-function persistSession(session: AuthSession, user: CurrentUserResponse): AuthSession & { user: CurrentUserResponse } {
-  localStorage.setItem('auth_user', JSON.stringify(user))
-  setAuthToken(session.access_token)
-  setTokenExpiresAt(session.expires_in)
-  setRefreshToken(session.refresh_token)
-  return { ...session, user }
-}
-
 // 登录的唯一入口是平台 OIDC（SPEC §9）：sub2api 不接触邮箱或密码。
 export async function getLoginRedirect(): Promise<string> {
   clearAuthToken()
@@ -50,40 +42,18 @@ export async function getLoginRedirect(): Promise<string> {
   return data.authorize_url
 }
 
-// 平台回调后，用一次性中间码换取 sub2api 本地会话。
 export type LoginResponse = AuthSession & { user: CurrentUserResponse }
 
+// 平台回调后，用一次性中间码换取 sub2api 本地会话与业务用户。
+// 后端在同一请求里完成会话校验与业务准入；未通过时它已撤销刚建立的会话。
 export async function completeLogin(code: string): Promise<LoginResponse> {
   clearAuthToken()
-  const { data } = await apiClient.post<AuthSession>('/auth/oidc/complete', { code })
-  return establishSession(data)
-}
-
-async function establishSession(session: AuthSession): Promise<AuthSession & { user: CurrentUserResponse }> {
-  let user: CurrentUserResponse
-  try {
-    const response = await apiClient.get<CurrentUserResponse>('/auth/me', {
-      headers: { Authorization: `Bearer ${session.access_token}` }
-    })
-    user = response.data
-  } catch (admissionError) {
-    // 未通过业务准入：撤销刚建立的本地会话，不留残余登录态
-    try {
-      await apiClient.post<void>('/auth/logout', undefined, {
-        headers: { Authorization: `Bearer ${session.access_token}` }
-      })
-    } catch (rollbackError) {
-      const status = (error: unknown) => {
-        const value = error as { status?: number; response?: { status?: number } }
-        return value?.response?.status ?? value?.status
-      }
-      console.error('Sign-in admission rollback failed', {
-        admissionStatus: status(admissionError), rollbackStatus: status(rollbackError)
-      })
-    }
-    throw admissionError
-  }
-  return persistSession(session, user)
+  const { data } = await apiClient.post<LoginResponse>('/auth/oidc/complete', { code })
+  localStorage.setItem('auth_user', JSON.stringify(data.user))
+  setAuthToken(data.access_token)
+  setTokenExpiresAt(data.expires_in)
+  setRefreshToken(data.refresh_token)
+  return data
 }
 
 export function getCurrentUser() {

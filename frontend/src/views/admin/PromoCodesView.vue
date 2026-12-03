@@ -112,7 +112,7 @@
           <template #cell-actions="{ row }">
             <div class="flex items-center space-x-1">
               <button
-                @click="copyRegisterLink(row)"
+                @click="copyRegisterLink"
                 class="flex flex-col items-center gap-0.5 rounded-lg p-1.5 text-gray-500 transition-colors hover:bg-green-50 hover:text-green-600 dark:hover:bg-green-900/20 dark:hover:text-green-400"
                 :title="t('admin.promo.copyRegisterLink')"
               >
@@ -663,10 +663,10 @@ const handleUpdate = async () => {
   }
 }
 
-// Copy Register Link
-const copyRegisterLink = async (code: PromoCode) => {
+// 复制登录链接（注册在平台完成，链接不携带促销码——促销码改由用户在 sub2api 内兑换）
+const copyRegisterLink = async () => {
   const baseUrl = window.location.origin
-  const registerLink = `${baseUrl}/register?promo=${encodeURIComponent(code.code)}`
+  const registerLink = `${baseUrl}/login`
 
   try {
     await navigator.clipboard.writeText(registerLink)

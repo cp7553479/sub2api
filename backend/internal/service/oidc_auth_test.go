@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -17,10 +18,14 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 )
+
+// testServiceKey 是测试内 sub2api 与模拟平台共享的服务密钥。
+const testServiceKey = "service-key-0123456789abcdef0123456789"
 
 // ===== 测试替身 =====
 
@@ -87,6 +92,19 @@ func newFakeOIDCProvider(t *testing.T) *fakeOIDCProvider {
 			"y": p.jwksY,
 		}}})
 	})
+	// 模拟平台的权限查询（/api/platform/permissions/sub2api/{uid}）：只对授予过 access 的身份返回权限
+	mux.HandleFunc("/api/platform/permissions/sub2api/", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Header.Get("Authorization") != "Bearer "+testServiceKey {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if strings.TrimPrefix(r.URL.Path, "/api/platform/permissions/sub2api/") != p.subject {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		_, _ = w.Write([]byte(`{"permissions":{"access":true,"admin":false},"version":"1"}`))
+	})
 	mux.HandleFunc("/token", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = r.ParseForm()
@@ -136,13 +154,15 @@ func newOIDCFixture(t *testing.T) *oidcFixture {
 	subject, err := uuid.Parse(provider.subject)
 	require.NoError(t, err)
 	f.users = &memoryUsers{user: &User{ID: 42, SupabaseUserID: subject.String(), Email: "user@example.test", Role: RoleUser, Status: StatusActive}}
-	f.platform = &snapshotPlatform{identity: SupabaseIdentity{UserID: subject, Email: "user@example.test", Status: StatusActive, BusinessID: 42}}
+	// 该身份已由平台授予 access：用户已开通，快照为新鲜（无需在登录时回查平台）
+	confirmed := time.Now()
+	f.platform = &snapshotPlatform{identity: SupabaseIdentity{UserID: subject, Email: "user@example.test", Status: StatusActive, BusinessID: 42, SnapshotAt: &confirmed}, provisioned: true}
 	cfg := &config.Config{
 		JWT: config.JWTConfig{Secret: strings.Repeat("s", 32), AccessTokenExpireMinutes: 60, RefreshTokenExpireDays: 30},
 		Supabase: config.SupabaseConfig{
 			Issuer: provider.server.URL, ClientID: "sub2api-client", ClientSecret: "client-secret-0123456789abcdef",
-			RedirectURL: "https://sub2api.example.test/api/v1/auth/oidc/callback", PlatformAPIURL: "http://platform.invalid",
-			PlatformServiceKey: strings.Repeat("k", 32), PermissionSnapshotTTLSeconds: 60, BridgeSchema: "platform_bridge", HTTPTimeoutSeconds: 2,
+			RedirectURL: "https://sub2api.example.test/api/v1/auth/oidc/callback", PlatformAPIURL: provider.server.URL + "/api",
+			PlatformServiceKey: testServiceKey, PermissionSnapshotTTLSeconds: 60, BridgeSchema: "platform_bridge", HTTPTimeoutSeconds: 2,
 		},
 	}
 	f.sessions, err = NewLocalSessionService(cfg, f.users, f.store)
@@ -253,15 +273,38 @@ func TestOIDCCompleteRejectsForgedAndReplayedRequests(t *testing.T) {
 	})
 }
 
-func TestOIDCCompleteOnlySignsInLinkedActiveUsers(t *testing.T) {
-	t.Run("unlinked platform identity", func(t *testing.T) {
+func TestOIDCCompleteOnlySignsInUsersThePlatformGrantedAccess(t *testing.T) {
+	t.Run("identity the platform never granted is refused", func(t *testing.T) {
 		f := newOIDCFixture(t)
 		q := f.begin(t)
 		f.provider.nonce = q.Get("nonce")
-		f.platform.identity.UserID = uuid.New() // token 的 sub 在平台上没有对应的绑定用户
+		f.platform.identity.UserID = uuid.New() // token 的 sub 在平台上没有对应的身份
 		_, err := f.svc.Complete(context.Background(), "code", q.Get("state"))
-		require.ErrorIs(t, err, ErrOIDCNotLinked)
-		require.Equal(t, 0, f.store.count(), "no session is created for an unlinked identity")
+		require.ErrorIs(t, err, ErrOIDCNotAuthorized)
+		require.Equal(t, 0, f.store.count(), "no session is created for an identity without access")
+	})
+	t.Run("a newly granted identity is confirmed at sign-in", func(t *testing.T) {
+		f := newOIDCFixture(t)
+		q := f.begin(t)
+		f.provider.nonce = q.Get("nonce")
+		f.platform.identity.SnapshotAt = nil // 角色刚分配、推送未到：本地还没有该身份的权限快照
+		session, err := f.svc.Complete(context.Background(), "code", q.Get("state"))
+		require.NoError(t, err)
+		require.Equal(t, 1, f.platform.snapshotCount(), "sign-in fetched the snapshot from the platform")
+		require.NotNil(t, f.platform.identity.SnapshotAt)
+		uid, _, err := f.sessions.Verify(session.AccessToken)
+		require.NoError(t, err)
+		require.Equal(t, int64(42), uid)
+	})
+	t.Run("platform unavailable while confirming an identity fails closed as a service error", func(t *testing.T) {
+		f := newOIDCFixture(t)
+		q := f.begin(t)
+		f.provider.nonce = q.Get("nonce")
+		f.platform.identity.SnapshotAt = nil
+		f.svc.refresher.client.Transport = failingTransport{}
+		_, err := f.svc.Complete(context.Background(), "code", q.Get("state"))
+		require.Equal(t, 503, infraerrors.Code(err), "an unreachable platform must not be reported as 'not authorized'")
+		require.Equal(t, 0, f.store.count())
 	})
 	t.Run("disabled user", func(t *testing.T) {
 		f := newOIDCFixture(t)
@@ -269,7 +312,7 @@ func TestOIDCCompleteOnlySignsInLinkedActiveUsers(t *testing.T) {
 		f.provider.nonce = q.Get("nonce")
 		f.platform.identity.Status = StatusDisabled
 		_, err := f.svc.Complete(context.Background(), "code", q.Get("state"))
-		require.ErrorIs(t, err, ErrPlatformDisabled)
+		require.ErrorIs(t, err, ErrOIDCNotAuthorized)
 		require.Equal(t, 0, f.store.count())
 	})
 	t.Run("tokens are not persisted beyond the session", func(t *testing.T) {
@@ -280,4 +323,11 @@ func TestOIDCCompleteOnlySignsInLinkedActiveUsers(t *testing.T) {
 		require.NoError(t, err)
 		require.Empty(t, f.states.items, "state and nonce are consumed")
 	})
+}
+
+// failingTransport makes every request to the platform fail at the network level.
+type failingTransport struct{}
+
+func (failingTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, errors.New("platform unreachable")
 }

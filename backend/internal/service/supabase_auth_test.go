@@ -97,6 +97,9 @@ type snapshotPlatform struct {
 	revoked  []int64
 	keyReads int
 	snapErr  error
+	// platformEmail = 平台只读桥报告的邮箱；provisioned = 已因授予 access 而开通的用户
+	platformEmail string
+	provisioned   bool
 }
 
 func (p *snapshotPlatform) RequireBusinessUser(context.Context, int64) (*SupabaseIdentity, error) {
@@ -124,21 +127,30 @@ func (p *snapshotPlatform) GetUser(_ context.Context, uid uuid.UUID) (*SupabaseI
 	return &id, nil
 }
 
-func (p *snapshotPlatform) StoreSnapshot(_ context.Context, _ uuid.UUID, snap *PermissionSnapshot) (*SupabaseIdentity, error) {
+func (p *snapshotPlatform) StoreSnapshot(_ context.Context, uid uuid.UUID, snap *PermissionSnapshot) (*SupabaseIdentity, error) {
 	if p.snapErr != nil {
 		return nil, p.snapErr
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if uid != p.identity.UserID {
+		return nil, ErrPlatformIdentity // 与真实仓储一致：平台不存在/未激活的身份不会被开通
+	}
 	p.stored = append(p.stored, *snap)
 	p.identity.IsAdmin = snap.Admin
-	p.identity.Status = StatusActive
-	if !snap.Access {
+	if snap.Access {
+		// 与真实仓储一致：授予 access 时开通（或恢复）用户并带入平台当前邮箱
+		p.identity.Status = StatusActive
+		p.identity.Email = p.platformEmail
+	} else {
 		p.identity.Status = StatusDisabled
-		p.revoked = append(p.revoked, p.identity.BusinessID)
+		if p.provisioned {
+			p.revoked = append(p.revoked, p.identity.BusinessID)
+		}
 	}
 	now := time.Now()
 	p.identity.SnapshotAt = &now
+	p.provisioned = true
 	id := p.identity
 	return &id, nil
 }
@@ -345,6 +357,7 @@ func TestStaleSnapshotRechecksPlatformAndAppliesAnswer(t *testing.T) {
 func TestPlatformRevokingAccessIsAppliedImmediately(t *testing.T) {
 	f := newAuthFixture(t, 2*time.Minute)
 	f.revoke.Store(true)
+	f.platform.provisioned = true // 用户已因先前授予 access 而开通
 	token := f.token(t)
 	_, _, err := f.svc.ResolveUser(context.Background(), token)
 	require.ErrorIs(t, err, ErrPlatformRevoked)

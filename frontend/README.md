@@ -21,6 +21,6 @@ pnpm --ignore-workspace lint:check
 pnpm --ignore-workspace build
 ```
 
-登录后以平台 access token 获取 `/api/v1/auth/me` 的业务 User；平台用户 UUID 与业务 bigint ID 分开。未完成业务准入时不保留浏览器登录态。注册可能要求邮件确认；退出等待平台实际撤销会话。邮箱和密码通过平台更新；业务头像、通知邮箱与业务资料继续由 sub2api 管理。
+登录经 OIDC 跳转到平台授权页，回调以一次性中间码换取 sub2api 自己签发的本地会话，再以该会话获取 `/api/v1/auth/me` 的业务 User；平台用户 UUID 与业务 bigint ID 分开。未通过业务准入时不保留浏览器登录态；退出总是清除本地状态。
 
 本地用户 OAuth 绑定、Passkey、TOTP、管理 MCP 授权、管理员密钥和安装建号入口已移除。供应商订阅 OAuth、微信支付回调和业务 API key 保持原生流程。

@@ -69,19 +69,21 @@ func TestPlatformInternalEndpointRequiresTheServiceKey(t *testing.T) {
 	require.Empty(t, state.stored, "a rejected request must never change permissions")
 }
 
-func TestPlatformInternalEndpointAppliesSnapshotAndRevokesOnAccessLoss(t *testing.T) {
+// 会话撤销由 StoreSnapshot 负责；handler 只落地快照并以 204 确认。
+func TestPlatformInternalEndpointAppliesSnapshots(t *testing.T) {
 	state := &handlerPlatformState{}
 	sessions := &handlerRefreshStore{}
 	router := newPlatformHandlerRouter(state, sessions)
 
 	require.Equal(t, http.StatusNoContent, post(router, "Bearer "+testServiceKey,
 		`{"supabase_user_id":"68c2fd76-2524-45c3-b7d3-7e24a9144357","permissions":{"access":true,"admin":true},"version":"1"}`).Code)
-	require.Equal(t, []service.PermissionSnapshot{{Access: true, Admin: true, Version: "1"}}, state.stored)
-	require.Empty(t, sessions.revoked, "sessions stay valid while access is granted")
-
 	require.Equal(t, http.StatusNoContent, post(router, "Bearer "+testServiceKey,
 		`{"supabase_user_id":"68c2fd76-2524-45c3-b7d3-7e24a9144357","permissions":{"access":false,"admin":false},"version":"2"}`).Code)
-	require.Equal(t, []int64{42}, sessions.revoked, "revoking access revokes the user's sessions immediately")
+	require.Equal(t, []service.PermissionSnapshot{
+		{Access: true, Admin: true, Version: "1"},
+		{Access: false, Admin: false, Version: "2"},
+	}, state.stored, "every valid snapshot reaches the repository exactly as received")
+	require.Empty(t, sessions.revoked, "the handler never revokes sessions itself; StoreSnapshot does")
 }
 
 func TestPlatformInternalEndpointRejectsMalformedBodies(t *testing.T) {

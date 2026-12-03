@@ -77,6 +77,7 @@ type UpdateProfileRequest struct {
 type userProfileResponse struct {
 	dto.User
 	AvatarURL string `json:"avatar_url,omitempty"`
+	RunMode   string `json:"run_mode"`
 }
 
 // GetProfile handles getting user profile

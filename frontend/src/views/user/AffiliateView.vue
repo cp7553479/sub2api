@@ -161,10 +161,11 @@ const loading = ref(true)
 const transferring = ref(false)
 const detail = ref<UserAffiliateDetail | null>(null)
 
+// 注册在平台完成，sub2api 不经手注册事件，因此邀请链接只指向登录入口，不携带归因参数。
 const inviteLink = computed(() => {
   if (!detail.value) return ''
-  if (typeof window === 'undefined') return `/register?aff=${encodeURIComponent(detail.value.aff_code)}`
-  return `${window.location.origin}/register?aff=${encodeURIComponent(detail.value.aff_code)}`
+  if (typeof window === 'undefined') return '/login'
+  return `${window.location.origin}/login`
 })
 
 // Rebate rate is a percentage in the range [0, 100]; backend already clamps it.

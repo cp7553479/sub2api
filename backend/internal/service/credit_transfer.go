@@ -13,6 +13,9 @@ import (
 // 平台积分兑换入账（SPEC §9）。兑换单号是两侧共用的幂等键。
 // 入账与回执在同一事务内完成：回执主键冲突即重复投递，不重复加余额。
 
+// MaxCreditTransferAmount 是单笔兑换上限，与平台的发起端一致。
+const MaxCreditTransferAmount = 1_000_000
+
 var (
 	ErrCreditTransferRejected = infraerrors.Forbidden("CREDIT_TRANSFER_REJECTED", "transfer cannot be applied")
 )
@@ -35,7 +38,7 @@ func NewCreditTransferService(platform PlatformIdentityRepository, repo CreditTr
 
 // Apply 校验目标用户后入账。重复投递是成功（幂等）；用户不满足条件返回 4xx 类错误供平台退回。
 func (s *CreditTransferService) Apply(ctx context.Context, transferID uuid.UUID, uid uuid.UUID, amount float64) error {
-	if amount <= 0 || math.IsNaN(amount) || math.IsInf(amount, 0) {
+	if amount <= 0 || amount > MaxCreditTransferAmount || math.IsNaN(amount) || math.IsInf(amount, 0) {
 		return ErrCreditTransferRejected
 	}
 	identity, err := s.platform.GetUser(ctx, uid)

@@ -65,16 +65,12 @@ func (h *PlatformHandler) ApplyPermissions(c *gin.Context) {
 		response.BadRequest(c, "supabase_user_id must be a UUID")
 		return
 	}
-	identity, err := h.platform.StoreSnapshot(c.Request.Context(), uid, &service.PermissionSnapshot{
+	// 会话撤销由 StoreSnapshot 统一处理（撤销 access 或收回管理员权限时），这里只落地快照。
+	if _, err := h.platform.StoreSnapshot(c.Request.Context(), uid, &service.PermissionSnapshot{
 		Access: req.Permissions.Access, Admin: req.Permissions.Admin, Version: req.Version,
-	})
-	if err != nil {
+	}); err != nil {
 		response.ErrorFrom(c, err)
 		return
-	}
-	if !req.Permissions.Access {
-		// 平台撤销访问：本地会话立即失效
-		_ = h.sessions.RevokeUser(c.Request.Context(), identity.BusinessID)
 	}
 	c.Status(http.StatusNoContent)
 }
@@ -105,8 +101,8 @@ func (h *PlatformHandler) ApplyCredit(c *gin.Context) {
 		response.BadRequest(c, "supabase_user_id must be a UUID")
 		return
 	}
-	if req.Amount <= 0 || req.Amount > 1e9 {
-		response.BadRequest(c, "amount must be positive")
+	if req.Amount <= 0 || req.Amount > service.MaxCreditTransferAmount {
+		response.BadRequest(c, "amount must be positive and within the transfer limit")
 		return
 	}
 	if err := h.credits.Apply(c.Request.Context(), transferID, uid, req.Amount); err != nil {
